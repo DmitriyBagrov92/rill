@@ -1,0 +1,10 @@
+{
+  "name": "Rill.Tests.Editor",
+  "rootNamespace": "Rill.Tests",
+  "references": ["Rill.Runtime", "Unity.Collections", "Unity.Mathematics", "Unity.Burst", "UnityEngine.TestRunner", "UnityEditor.TestRunner"],
+  "includePlatforms": ["Editor"],
+  "overrideReferences": true,
+  "precompiledReferences": ["nunit.framework.dll"],
+  "autoReferenced": false,
+  "defineConstraints": ["UNITY_INCLUDE_TESTS"]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "Rill.Runtime",
+  "rootNamespace": "Rill",
+  "references": [
+    "Unity.Burst",
+    "Unity.Collections",
+    "Unity.Mathematics"
+  ],
+  "autoReferenced": true
+}
