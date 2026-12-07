@@ -466,5 +466,49 @@ namespace Rill.Tests
             Assert.AreEqual(0f, (float)corner.x, "none on the dry rim");
             Assert.AreEqual(0f, (float)corner.z, "not even a film");
         }
+
+        /// <summary>
+        /// A dry bank next to the water has the water's height in the map, not its own ground's: a ground shader soaks what
+        /// lies under the height it reads (bilinearly, so the bank's column is mixed into the ground beside the water).
+        /// With the bank's own ground height there, a pit wall was soaked half a metre above the water, in a stripe at
+        /// every row of columns.
+        /// </summary>
+        [Test]
+        public void TheMapForShaders_GivesADryBankTheWaterLevel_NotItsOwnGround([Values(1.5f, 3f, 6f)] float volume)
+        {
+            using var g = Bowl(24, 5f, 2f);
+            using var f = g.Field(Cell, Rates, Water, Rain);
+            f.Add(11, 11, 3.1f, Water, volume);
+            Run(f, 40f);
+            var map = new NativeArray<half4>(24 * 24, Allocator.TempJob);
+            f.WriteSkyWater(map, 2f);
+            var banks = 0;
+            var worst = 0f;
+            for (var z = 0; z < 24; z++)
+            for (var x = 0; x < 24; x++)
+            {
+                // A dry column (no film) next to wet ones: the shader's bilinear reading of the map mixes it into the
+                // ground beside the water, whether it counts as covered or not. Its height must be one of theirs.
+                if ((float)map[z * 24 + x].z > 0f) continue;
+                float low = float.MaxValue, high = float.MinValue;
+                for (var dz = -1; dz <= 1; dz++)
+                for (var dx = -1; dx <= 1; dx++)
+                {
+                    int nx = x + dx, nz = z + dz;
+                    if (nx < 0 || nz < 0 || nx >= 24 || nz >= 24 || (float)map[nz * 24 + nx].z <= 0f) continue;
+                    low = Mathf.Min(low, (float)map[nz * 24 + nx].y);
+                    high = Mathf.Max(high, (float)map[nz * 24 + nx].y);
+                }
+
+                if (high == float.MinValue) continue;
+                banks++;
+                var y = (float)map[z * 24 + x].y;
+                worst = Mathf.Max(worst, Mathf.Max(y - high, low - y));
+            }
+
+            map.Dispose();
+            Assert.Greater(banks, 3, "(dry columns round the pond)");
+            Assert.Less(worst, 0.01f, $"{banks} bank columns: their height is that of the water beside them, off by at most");
+        }
     }
 }

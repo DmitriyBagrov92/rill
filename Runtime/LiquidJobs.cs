@@ -326,7 +326,8 @@ namespace Rill
     /// <summary>
     /// The water open to the sky as a per-column map for the shaders (read through a smooth B-spline, so every outline drawn
     /// from it is a curve, never the cells'): x = standing water (0 below ~6 mm … 1 from ~1.8 cm — the water shader draws a
-    /// sheet there), y = its surface (or, dry, the ground) height (m, world), z = a film of water on the ground (0 dry … 1
+    /// sheet there), y = its surface (or, dry, the ground) height (m, world; a dry bank counted as covered gets the level of
+    /// the water it borders), z = a film of water on the ground (0 dry … 1
     /// from ~4 mm — the terrain shader makes it dark and glossy, so thin rain films read as wet ground, not as tiles).
     /// </summary>
     [BurstCompile]
@@ -357,11 +358,17 @@ namespace Rill
             var x = c % SizeX;
             var z = c / SizeX;
             var standing = d > 0f ? Sheet(x, z, s, d) : 0f;
+            var surface = Floor[s] + d;
             // Dry ground that stands above water next to it (a bank, a pit wall) counts as covered: the sheet runs level
             // into it and the terrain itself cuts the waterline. Without this the smooth outline would end the water half a
             // column short of every wall.
+            // Dry ground next to water has that water's level for its height, not its own ground's: a ground shader soaks
+            // what lies under the height it reads here (bilinearly, so this column is mixed into the ground beside the
+            // water), and with the bank's top there a pit wall was soaked well above the water, in a stripe at every row
+            // of columns.
             if (d <= 0f)
             {
+                var bordered = false;
                 for (var dz = -1; dz <= 1; dz++)
                 for (var dx = -1; dx <= 1; dx++)
                 {
@@ -373,13 +380,16 @@ namespace Rill
                     if (nn == 0 || Ceil[sn] < LiquidMath.Sky * 0.5f) continue;
                     var dn = Depth[sn];
                     if (dn <= LiquidField.WetDepth || Floor[sn] + dn > Floor[s]) continue; // dry, or its water stands above this ground
+                    var eta = Floor[sn] + dn;
+                    if (!bordered || eta > surface) surface = eta;
+                    bordered = true;
                     standing = math.max(standing, Sheet(nx, nz, sn, dn));
                 }
             }
 
             // w = muddiness × film: the shader divides the smoothed w by the smoothed film (normalised convolution), so the
             // colour blends only between wet columns and never fades toward "clear" at an edge.
-            Map[c] = new half4((half)standing, (half)(OriginY + Floor[s] + d), (half)film, (half)(Mud[s] * film));
+            Map[c] = new half4((half)standing, (half)(OriginY + surface), (half)film, (half)(Mud[s] * film));
         }
 
         /// <summary>
