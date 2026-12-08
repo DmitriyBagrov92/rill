@@ -52,6 +52,14 @@ namespace Rill
         private NativeArray<float> _oldFloor, _oldCeil, _oldDepth, _oldMud; // the spans a rebuilt column had, while its liquid is carried over
         private NativeArray<float4> _flux;
         private NativeArray<int4> _target;
+        // Per type (index = type − 1): its traits, and the slot of the which-liquid map it is drawn in.
+        private NativeArray<LiquidTraitsData> _traits;
+        private NativeArray<byte> _slots;
+        private readonly byte[] _slotOwner = { 1, 2, 3, 4 }; // the type each channel of the which-liquid map draws
+        private NativeArray<float> _age, _agePrev; // seconds since each span's liquid was poured (only liquids that cure)
+        private NativeList<LiquidCured> _cured;
+        private float[] _rebuildAge = new float[64];
+        private bool _anyCure;
         private NativeArray<float2> _vel;
         private NativeList<int> _active;
         private NativeList<int> _rebuild;
@@ -73,7 +81,8 @@ namespace Rill
         /// <param name="sizeZ">Columns along z.</param>
         /// <param name="cell">Side of a column (m).</param>
         /// <param name="top">The height (m) no liquid surface is ever reported above (the top of the host's world).</param>
-        /// <param name="flowRates">Per liquid type (index = type − 1): 1 = water; lower flows more sluggishly. None = one liquid.</param>
+        /// <param name="flowRates">Per liquid type (index = type − 1): 1 = water; lower flows more sluggishly. None = one liquid.
+        /// The rest of how each type behaves: <see cref="SetTraits"/>.</param>
         /// <param name="waterType">The type that is water, if any: rainwater mixes into it as its muddiness.</param>
         /// <param name="rainType">The type that is rainwater, if any (what <see cref="Step"/>'s rain adds).</param>
         public LiquidField(ILiquidGround ground, int sizeX, int sizeZ, float cell, float top, float[] flowRates = null, byte waterType = 0, byte rainType = 0)
@@ -127,8 +136,64 @@ namespace Rill
             _tileLo = new NativeArray<float>(_tileActive.Length, Allocator.Persistent);
             _tileHi = new NativeArray<float>(_tileActive.Length, Allocator.Persistent);
             for (var i = 0; i < _target.Length; i++) _target[i] = new int4(-1);
+            _traits = new NativeArray<LiquidTraitsData>(255, Allocator.Persistent);
+            _slots = new NativeArray<byte>(255, Allocator.Persistent);
+            for (var i = 0; i < 255; i++)
+            {
+                _traits[i] = LiquidTraitsData.From(LiquidTraits.Default(i + 1 == (waterType != 0 ? waterType : 1))); // as before: the water dries
+                _slots[i] = (byte)Mathf.Min(i, LiquidWaterMapsJob.Kinds - 1);
+            }
+
+            _age = new NativeArray<float>(spans, Allocator.Persistent);
+            _agePrev = new NativeArray<float>(spans, Allocator.Persistent);
+            _cured = new NativeList<LiquidCured>(64, Allocator.Persistent);
             Init();
         }
+
+        /// <summary>How liquid <paramref name="type"/> behaves (soaking, rain, drying, sticking, setting).</summary>
+        public void SetTraits(byte type, LiquidTraits traits)
+        {
+            if (type == 0) return;
+            _traits[type - 1] = LiquidTraitsData.From(traits);
+            _anyCure = false;
+            for (var i = 0; i < _traits.Length; i++) _anyCure |= _traits[i].CureSeconds > 0f;
+        }
+
+        /// <summary>The traits liquid <paramref name="type"/> has now.</summary>
+        public LiquidTraits TraitsOf(byte type)
+        {
+            if (type == 0) return default;
+            var t = _traits[type - 1];
+            return new LiquidTraits
+            {
+                Soaks = t.Soaks != 0, TakesRain = t.TakesRain != 0, Evaporates = t.Evaporates != 0, StickDepth = t.StickDepth,
+                CureSeconds = t.CureSeconds,
+            };
+        }
+
+        /// <summary>
+        /// Which channel (0..3) of the which-liquid map (<see cref="WriteWaterMaps"/>, the shader's optics) liquid
+        /// <paramref name="type"/> is drawn with. Default: type − 1, the fourth and later types share the last one.
+        /// </summary>
+        public void SetKindSlot(byte type, int slot)
+        {
+            if (type == 0) return;
+            var k = (byte)Mathf.Clamp(slot, 0, LiquidWaterMapsJob.Kinds - 1);
+            _slots[type - 1] = k;
+            _slotOwner[k] = type;
+        }
+
+        /// <summary>The type whose optics channel <paramref name="slot"/> of the which-liquid map is drawn with (the last given it; by default slot + 1).</summary>
+        public byte SlotOwner(int slot) => _slotOwner[Mathf.Clamp(slot, 0, _slotOwner.Length - 1)];
+
+        /// <summary>
+        /// Liquid that set during the last <see cref="Step"/> or <see cref="StepTicks"/> call
+        /// (<see cref="LiquidTraits.CureSeconds"/>): it has left the field; the host makes it solid.
+        /// </summary>
+        public NativeArray<LiquidCured> Cured => _cured.AsArray();
+
+        /// <summary>Seconds since the liquid in span s was poured (liquids that cure; 0 for the rest).</summary>
+        public float AgeOf(int s) => s < 0 ? 0f : _age[s];
 
         public byte WaterType => _water;
         public byte RainType => _rain;
@@ -195,7 +260,7 @@ namespace Rill
             new LiquidWaterMapsJob
             {
                 Count = _count, Floor = _floor, Ceil = _ceil, Depth = _depth, Vel = _vel, Foam = _foam, Type = _type, Flow = flow,
-                Shape = shape, Kind = kind, SizeX = _sx, SizeZ = _sz, VoxelSize = _vs, Water = _water, Rain = _rain,
+                Shape = shape, Kind = kind, Slots = _slots, SizeX = _sx, SizeZ = _sz, VoxelSize = _vs, Water = _water, Rain = _rain,
             }.Schedule(_cols, 512).Complete();
         }
 
@@ -358,6 +423,8 @@ namespace Rill
             var m = mud >= 0f ? mud : type == _rain ? 1f : 0f;
             var old = _depth[s];
             _mud[s] = old + d > 0f ? (_mud[s] * old + m * d) / (old + d) : m;
+            // A fresh portion makes a curing layer younger by its share of the volume.
+            _age[s] = old > WetDepth && old + d > 0f ? _age[s] * old / (old + d) : 0f;
             _depth[s] = old + d;
             _type[s] = t == 0 || old <= WetDepth ? (type == _rain && _water != 0 ? _water : type) : t;
             if (family && _water != 0) _type[s] = _water;
@@ -380,6 +447,7 @@ namespace Rill
                 _depth[s] = 0f;
                 _type[s] = 0;
                 _mud[s] = 0f;
+                _age[s] = 0f;
             }
 
             var c = s / MaxSpans;
@@ -528,6 +596,7 @@ namespace Rill
         /// </summary>
         public void Step(float dt, float rainMetersPerMinute)
         {
+            _cured.Clear();
             if (Paused) return;
             _acc += dt;
             var tickDt = 1f / TickRate;
@@ -551,6 +620,7 @@ namespace Rill
         /// <summary>Runs exactly <paramref name="ticks"/> fixed ticks now, whatever the frame time (deterministic runs).</summary>
         public void StepTicks(int ticks, float rainMetersPerMinute)
         {
+            _cured.Clear();
             for (var i = 0; i < ticks; i++) Tick(1f / TickRate, rainMetersPerMinute);
         }
 
@@ -562,11 +632,22 @@ namespace Rill
             _surfaceDt += dt;
             if (_tick % LiquidTuning.SoakEvery == 0)
             {
+                if (_anyCure)
+                {
+                    if (_cured.Capacity < _cured.Length + _cols * MaxSpans) _cured.Capacity = _cured.Length + _cols * MaxSpans;
+                    new LiquidCureJob
+                    {
+                        Count = _count, Floor = _floor, Depth = _depth, Mud = _mud, Type = _type, Age = _age, Activity = _activity,
+                        Wake = _wake, Traits = _traits, Cured = _cured.AsParallelWriter(), SizeX = _sx, TilesX = _tilesX,
+                        TileSize = TileSize, Dt = _surfaceDt, VoxelSize = _vs,
+                    }.Schedule(_cols, 256).Complete();
+                }
+
                 new LiquidSoakJob
                 {
                     Count = _count, Ceil = _ceil, Depth = _depth, Type = _type, Mud = _mud, Kind = _kind, Moist = _moist,
                     Activity = _activity, Debt = _soakDebt, Wake = _wake, SizeX = _sx, TilesX = _tilesX, TileSize = TileSize,
-                    Dt = _surfaceDt, Rain = rainMetersPerMinute / 60f, Water = _water != 0 ? _water : (byte)1,
+                    Dt = _surfaceDt, Rain = rainMetersPerMinute / 60f, Water = _water != 0 ? _water : (byte)1, Traits = _traits,
                 }.Schedule(_cols, 256).Complete();
                 _surfaceDt = 0f;
             }
@@ -582,7 +663,7 @@ namespace Rill
                 new LiquidFluxJob
                 {
                     Columns = _active.AsArray(), Count = _count, Floor = _floor, Ceil = _ceil, Depth = _depth, Type = _type,
-                    FlowRates = _flowRates, Flux = _flux, Target = _target, Wake = _wake,
+                    FlowRates = _flowRates, Traits = _traits, Flux = _flux, Target = _target, Wake = _wake,
                     SizeX = _sx, SizeZ = _sz, TilesX = _tilesX, TileSize = TileSize, Dt = sub, VoxelSize = _vs,
                     Water = _water, Rain = _rain,
                 }.Schedule(_active.Length, 32).Complete();
@@ -590,12 +671,17 @@ namespace Rill
                 // Liquid flowing over a tile border wakes the tile it flows into before anything is applied.
                 if (TakeWakes()) BuildActiveList();
 
-                new LiquidSnapshotJob { Columns = _active.AsArray(), Mud = _mud, Type = _type, MudPrev = _mudPrev, TypePrev = _typePrev }
+                new LiquidSnapshotJob
+                    {
+                        Columns = _active.AsArray(), Count = _count, Mud = _mud, Type = _type, MudPrev = _mudPrev, TypePrev = _typePrev, Age = _age,
+                        AgePrev = _agePrev, Cures = _anyCure,
+                    }
                     .Schedule(_active.Length, 128).Complete();
                 new LiquidApplyJob
                 {
                     Columns = _active.AsArray(), Count = _count, Floor = _floor, Ceil = _ceil, Flux = _flux, Target = _target,
-                    MudPrev = _mudPrev, TypePrev = _typePrev, Depth = _depth, Mud = _mud, Type = _type, Vel = _vel,
+                    MudPrev = _mudPrev, TypePrev = _typePrev, Depth = _depth, Mud = _mud, Type = _type, Vel = _vel, Age = _age,
+                    AgePrev = _agePrev, Cures = _anyCure,
                     Activity = _activity, Speed = _speed, SizeX = _sx, SizeZ = _sz, Dt = sub, VoxelSize = _vs,
                 }.Schedule(_active.Length, 32).Complete();
             }
@@ -638,6 +724,26 @@ namespace Rill
             _rebuild.Clear();
             foreach (var c in _dirtyColumns) _rebuild.Add(c);
             _dirtyColumns.Clear();
+            // A setting liquid keeps its age through the rebuild (ground settling round a puddle rebuilds its columns
+            // again and again: started afresh each time, it would never set). One age per column, by volume.
+            if (_anyCure)
+            {
+                if (_rebuildAge.Length < _rebuild.Length) _rebuildAge = new float[_rebuild.Length * 2];
+                for (var i = 0; i < _rebuild.Length; i++)
+                {
+                    var c = _rebuild[i];
+                    float v = 0f, a = 0f;
+                    for (var k = 0; k < _count[c]; k++)
+                    {
+                        var sp = c * MaxSpans + k;
+                        v += _depth[sp];
+                        a += _depth[sp] * _age[sp];
+                    }
+
+                    _rebuildAge[i] = v > 0f ? a / v : 0f;
+                }
+            }
+
             // The columns' liquid is set aside, the ground says where their gaps are now, and the liquid is put back
             // into the new spans (LiquidCarryJob).
             new LiquidStashJob
@@ -660,6 +766,7 @@ namespace Rill
             for (var i = 0; i < _rebuild.Length; i++)
             {
                 var c = _rebuild[i];
+                for (var k = 0; k < MaxSpans; k++) _age[c * MaxSpans + k] = _anyCure && k < _count[c] && _depth[c * MaxSpans + k] > 0f ? _rebuildAge[i] : 0f;
                 ResetNeighbourPipes(c);
                 WakeColumn(c);
                 MarkChanged(c, -1000f, 1000f);
@@ -860,6 +967,7 @@ namespace Rill
             _oldCount.Dispose(); _oldType.Dispose(); _oldFloor.Dispose(); _oldCeil.Dispose(); _oldDepth.Dispose(); _oldMud.Dispose();
             (_ground as IDisposable)?.Dispose();
             _tileChange.Dispose(); _tileSpeed.Dispose(); _tileActiveFlags.Dispose(); _tileMoved.Dispose(); _tileLo.Dispose(); _tileHi.Dispose();
+            _traits.Dispose(); _slots.Dispose(); _age.Dispose(); _agePrev.Dispose(); _cured.Dispose();
             if (!_foam.IsCreated) return;
             _foam.Dispose(); _foamNext.Dispose(); _impact.Dispose(); _impactY.Dispose(); _falls.Dispose(); _anyFoam.Dispose();
         }

@@ -70,6 +70,9 @@ Shader "Rill/Water"
             // (0 clear … 1 opaque mud); scatter rgb = the colour light picks up inside, a = surface roughness boost.
             float4 _RillLiquidAbsorb[8];
             float4 _RillLiquidScatter[8];
+            // The optics of each channel of the which-liquid map (LiquidField.SetKindSlot; by default type = channel + 1).
+            float4 _RillSlotAbsorb[4];
+            float4 _RillSlotScatter[4];
             float _RillRainLiquid; // index of rainwater's optics (blended in by the vertex muddiness)
 
             struct Attributes
@@ -259,8 +262,8 @@ Shader "Rill/Water"
                 float kaa = max(0.07, fwidth(lead) * 1.5);
                 float second = smoothstep(-kaa, kaa, lead); // 0 = liquid k0 … 1 = liquid k1
                 half kinded = open * (half)smoothstep(0.02, 0.25, kBest);
-                float4 absorbOwn = lerp(_RillLiquidAbsorb[type], lerp(_RillLiquidAbsorb[k0], _RillLiquidAbsorb[k1], second), kinded);
-                float4 scatterOwn = lerp(_RillLiquidScatter[type], lerp(_RillLiquidScatter[k0], _RillLiquidScatter[k1], second), kinded);
+                float4 absorbOwn = lerp(_RillLiquidAbsorb[type], lerp(_RillSlotAbsorb[k0], _RillSlotAbsorb[k1], second), kinded);
+                float4 scatterOwn = lerp(_RillLiquidScatter[type], lerp(_RillSlotScatter[k0], _RillSlotScatter[k1], second), kinded);
                 // Rain muddies clear liquids; an opaque one (oil) hides it.
                 mud *= 1.0 - saturate(absorbOwn.a);
                 float4 absorb = lerp(absorbOwn, _RillLiquidAbsorb[rainType], mud);

@@ -26,6 +26,7 @@ shader is for URP.
 | ![A stream down a valley, two waterfalls, a pond](Documentation~/images/valley.png) | The demo valley: a spring at its head, the stream finds its own way down, goes over a ledge in two falls and fills the hollow below. |
 | ![The falls from closer](Documentation~/images/falls.png) | Where the stream goes over the ledge the sheet ends on the lip and the water is drawn falling; it churns white where it lands and runs on. |
 | ![After a shower](Documentation~/images/shower.png) | After a shower with no spring at all: the run-off has gathered into the stream, puddles stand in the hollows of the upper ground, the pond is full and overflows down the valley. |
+| ![Glue on the valley's bank](Documentation~/images/glue.png) | A second liquid with traits of its own (`LiquidTraits`): a grey glue poured on the bank. A film of it clings to the slope and only the excess runs; it takes no rain, does not soak in; ten seconds after it was poured it sets and leaves the water (`LiquidField.Cured`). |
 
 (The package itself on bare ground — the sample scene, a sun. Nothing is drawn in afterwards.)
 
@@ -46,7 +47,8 @@ Package Manager → Rill → Samples → **Valley** → Import. Put `ValleyDemo`
 directional light and a camera looking at it (the valley is 48 × 48 m, from the object's position towards +x and +z)
 and press Play. A spring at the head of the valley feeds a stream; sliders in the corner set the spring and the rain.
 Try: turn the spring off and watch the stream thin, the falls stop and the pond come to rest (the counter of awake tiles
-goes to zero); then rain on it.
+goes to zero); then rain on it. Pour glue on the bank: a grey film clings to the slope, only its excess runs down, the
+rain does not touch it — and ten seconds after it was poured it sets and leaves the water (a game would make it solid).
 
 ## Use
 
@@ -122,6 +124,24 @@ the water is mirrored into the voxels' cells for saves.
 with `LiquidSheetJob` (any chunk size; chunks share their border vertices), and calls `LiquidMaps.Update` once a
 frame. A host with its own chunks and frame order uses those two directly.
 
+### Liquids of their own kind: `LiquidTraits`
+
+Each type can behave its own way beyond its flow rate. A glue that clings, takes no rain, never soaks in or dries, and
+sets six seconds after it was poured:
+
+```csharp
+field.SetTraits(glue, new LiquidTraits { Soaks = false, TakesRain = false, Evaporates = false,
+                                         StickDepth = 0.003f, CureSeconds = 6f });
+field.SetKindSlot(glue, 3);   // drawn in the which-liquid map's last channel, with its own optics
+
+field.Step(dt, rain);
+foreach (var c in field.Cured)   // what set during that Step: it has left the field
+    MakeSolid(c.Column, c.Floor, c.Volume);
+```
+
+A film thinner than `StickDepth` holds on a wall; only what lies over it runs. A setting liquid's age travels with it
+(a pour sets as one); a fresh portion makes a layer younger by its share; pumped out before it sets, nothing sets.
+
 A ground shader can join in: include `Packages/dev.rill.water/Runtime/Shaders/RillWater.hlsl` and call
 `RillGroundFilm` (the thinnest water is not a sheet but wet, glossy ground), `RillRainRipples`, `RillSkyExposure`
 (what the sky reaches). Set `LiquidMaps.Rain` (0..1) for raindrop rings.
@@ -185,7 +205,11 @@ is lost but what dries off thin films; a sheet on three slopes runs at Manning's
 rises in the other; ground raised under a pond lifts it, a ditch drains it; rain stands on rock, soaks into soil,
 turf drinks it; rain muddies groundwater; oil and water do not mix and oil runs slower; pumping and wading; still water
 sleeps and wakes; a pond is drawn as one level sheet whatever the chunk size; a fall is drawn and churns; the shader
-map shows water where it stands; the same run twice is the same to the bit.
+map shows water where it stands and gives a bank beside it the water's level; the same run twice is the same to the bit.
+`Tests/Editor/LiquidTraitsTests.cs` measures the traits: a glue film holds on three slopes and its excess runs, it does
+not soak into three soils or take rain, an oil made to dry dries and water made not to does not, a liquid sets on time
+and to the volume (also while the ground under it is rebuilt), a fresh pour makes it younger, pumped out it does not set,
+water runs round it, each type is drawn in the map channel it was given, and without traits nothing changes to the bit.
 
 ## Working on it
 

@@ -26,6 +26,8 @@ namespace Rill
         private static readonly int LiquidAbsorbId = Shader.PropertyToID("_RillLiquidAbsorb");
         private static readonly int LiquidScatterId = Shader.PropertyToID("_RillLiquidScatter");
         private static readonly int RainLiquidId = Shader.PropertyToID("_RillRainLiquid");
+        private static readonly int SlotAbsorbId = Shader.PropertyToID("_RillSlotAbsorb");
+        private static readonly int SlotScatterId = Shader.PropertyToID("_RillSlotScatter");
         private static readonly int RainId = Shader.PropertyToID("_RillRain");
         private static readonly int FreezeId = Shader.PropertyToID("_RillWaterFreeze");
         private static readonly int FrozenTimeId = Shader.PropertyToID("_RillWaterFrozenTime");
@@ -76,7 +78,8 @@ namespace Rill
         /// <summary>
         /// Per liquid type (index = type − 1, up to 8): <paramref name="absorb"/> rgb = absorption per metre, a = turbidity
         /// (0 clear … 1 opaque mud); <paramref name="scatter"/> rgb = the colour light picks up inside, a = surface
-        /// roughness boost. Types left out are clear water.
+        /// roughness boost. Types left out are clear water. Each channel of the which-liquid map is drawn with the optics of
+        /// the type it was given to (<see cref="LiquidField.SetKindSlot"/>): set the slots first.
         /// </summary>
         public void SetOptics(Vector4[] absorb, Vector4[] scatter)
         {
@@ -91,6 +94,17 @@ namespace Rill
             Shader.SetGlobalVectorArray(LiquidAbsorbId, a);
             Shader.SetGlobalFloat(RainLiquidId, _field.RainType > 0 ? _field.RainType - 1 : 0);
             Shader.SetGlobalVectorArray(LiquidScatterId, s);
+            var sa = new Vector4[LiquidWaterMapsJob.Kinds];
+            var ss = new Vector4[LiquidWaterMapsJob.Kinds];
+            for (var k = 0; k < sa.Length; k++)
+            {
+                var owner = Mathf.Clamp(_field.SlotOwner(k) - 1, 0, 7);
+                sa[k] = a[owner];
+                ss[k] = s[owner];
+            }
+
+            Shader.SetGlobalVectorArray(SlotAbsorbId, sa);
+            Shader.SetGlobalVectorArray(SlotScatterId, ss);
         }
 
         /// <summary>The optics of clear water (see <see cref="SetOptics"/>).</summary>

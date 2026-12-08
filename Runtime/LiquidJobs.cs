@@ -18,6 +18,7 @@ namespace Rill
         [ReadOnly] public NativeArray<int> Columns;
         [ReadOnly] public NativeArray<byte> Count, Type;
         [ReadOnly] public NativeArray<float> Floor, Ceil, Depth, FlowRates;
+        [ReadOnly] public NativeArray<LiquidTraitsData> Traits;
         [NativeDisableParallelForRestriction] public NativeArray<float4> Flux;
         [NativeDisableParallelForRestriction] public NativeArray<int4> Target;
         [NativeDisableParallelForRestriction] public NativeArray<byte> Wake;
@@ -45,6 +46,9 @@ namespace Rill
                 var h = wet ? LiquidMath.Head(fs, cs, d) : fs;
                 var t = Type[s];
                 var rate = t > 0 && t <= FlowRates.Length ? FlowRates[t - 1] : 1f;
+                // What lies over the liquid's yield depth runs; the rest clings to the ground (LiquidTraits.StickDepth).
+                var stick = t > 0 ? Traits[t - 1].StickDepth : 0f;
+                var mobile = d - stick;
                 var oldF = Flux[s];
                 var oldT = Target[s];
                 var f = float4.zero;
@@ -71,7 +75,7 @@ namespace Rill
                         // A neighbour in another tile may be asleep: if its water stands above ours (or above our dry floor)
                         // it has to flow here, so its tile wakes. Sleep is not a wall.
                         if (ntile != tile && dn > LiquidField.WetDepth && hn > math.max(h, wb) + LiquidTuning.PullMargin) Wake[ntile] = 1;
-                        if (!wet || h <= wb + LiquidField.WetDepth) continue; // dry, or the liquid doesn't reach this window
+                        if (!wet || mobile <= LiquidField.WetDepth || h <= wb + LiquidField.WetDepth) continue; // dry, held, or the liquid doesn't reach this window
                         if (dn > 0f && !LiquidMath.Compatible(t, Type[sn], Water, Rain)) continue;
                         // The whole drop of the surface drives the flow, also where the neighbour's water lies below this
                         // floor: the ground between two column centres is a slope, not a step (a sheet 2 cm deep on a bed
@@ -92,6 +96,7 @@ namespace Rill
                     // accelerates by g · depth · drive (cross-section depth × width over a pipe one column long), so a thin
                     // sheet carries little and a deep pond a lot.
                     var film = math.max(0f, math.min(h, cs) - bestWb);
+                    if (stick > 0f) film = math.min(film, mobile); // (only then: rounding may put the film a hair over the depth)
                     var pipe = math.clamp(film, 1e-4f, LiquidTuning.MaxPipeDepth);
                     var q = prev + Dt * LiquidMath.G * pipe * rate * bestDrive;
                     // Friction, implicit: wave damping, the viscous drag of a film, and the ground's roughness (Manning:
@@ -113,7 +118,7 @@ namespace Rill
                 }
 
                 var outflow = (f.x + f.y + f.z + f.w) * Dt;
-                var have = d * area;
+                var have = stick > 0f ? math.max(0f, mobile) * area : d * area;
                 if (outflow > have) f *= have / outflow;
                 Flux[s] = f;
                 Target[s] = tg;
@@ -130,19 +135,29 @@ namespace Rill
     public struct LiquidSnapshotJob : IJobParallelFor
     {
         [ReadOnly] public NativeArray<int> Columns;
-        [ReadOnly] public NativeArray<float> Mud;
+        [ReadOnly] public NativeArray<byte> Count;
+        [ReadOnly] public NativeArray<float> Mud, Age;
         [ReadOnly] public NativeArray<byte> Type;
-        [NativeDisableParallelForRestriction] public NativeArray<float> MudPrev;
+        [NativeDisableParallelForRestriction] public NativeArray<float> MudPrev, AgePrev;
         [NativeDisableParallelForRestriction] public NativeArray<byte> TypePrev;
+        /// <summary>Some liquid sets: ages travel with the liquid too.</summary>
+        public bool Cures;
 
         public void Execute(int index)
         {
-            var s0 = Columns[index] * LiquidField.MaxSpans;
-            for (var k = 0; k < LiquidField.MaxSpans; k++)
+            // Only the spans the column has: slots past its count never pass liquid (rebuilt columns clear all their
+            // pipes, and the flux job sets only real spans'), so nothing reads theirs.
+            var c = Columns[index];
+            var s0 = c * LiquidField.MaxSpans;
+            int n = Count[c];
+            for (var k = 0; k < n; k++)
             {
                 MudPrev[s0 + k] = Mud[s0 + k];
                 TypePrev[s0 + k] = Type[s0 + k];
             }
+
+            if (!Cures) return;
+            for (var k = 0; k < n; k++) AgePrev[s0 + k] = Age[s0 + k];
         }
     }
 
@@ -155,14 +170,16 @@ namespace Rill
     {
         [ReadOnly] public NativeArray<int> Columns;
         [ReadOnly] public NativeArray<byte> Count, TypePrev;
-        [ReadOnly] public NativeArray<float> Floor, Ceil, MudPrev;
+        [ReadOnly] public NativeArray<float> Floor, Ceil, MudPrev, AgePrev;
         [ReadOnly] public NativeArray<float4> Flux;
         [ReadOnly] public NativeArray<int4> Target;
-        [NativeDisableParallelForRestriction] public NativeArray<float> Depth, Mud, Activity, Speed;
+        [NativeDisableParallelForRestriction] public NativeArray<float> Depth, Mud, Activity, Speed, Age;
         [NativeDisableParallelForRestriction] public NativeArray<byte> Type;
         [NativeDisableParallelForRestriction] public NativeArray<float2> Vel;
         public int SizeX, SizeZ;
         public float Dt, VoxelSize;
+        /// <summary>Some liquid sets (<see cref="LiquidTraits.CureSeconds"/>): its age travels with it, as its muddiness does.</summary>
+        public bool Cures;
 
         private const int MS = LiquidField.MaxSpans;
 
@@ -180,6 +197,7 @@ namespace Rill
                 var s = c * MS + k;
                 var inflow = 0f;
                 var mudIn = 0f;
+                var ageIn = 0f;
                 byte inType = 0;
                 var dirIn = float4.zero; // inflow arriving from the neighbour in direction d
                 for (var d = 0; d < 4; d++)
@@ -189,7 +207,8 @@ namespace Rill
                     if (nx < 0 || nz < 0 || nx >= SizeX || nz >= SizeZ) continue;
                     var nc = nz * SizeX + nx;
                     var opp = d ^ 1;
-                    for (var m = 0; m < MS; m++)
+                    int nn = Count[nc]; // (slots past a column's count have no pipes)
+                    for (var m = 0; m < nn; m++)
                     {
                         var sm = nc * MS + m;
                         if (Target[sm][opp] != s) continue;
@@ -198,6 +217,7 @@ namespace Rill
                         inflow += q;
                         dirIn[d] += q;
                         mudIn += q * MudPrev[sm];
+                        if (Cures) ageIn += q * AgePrev[sm];
                         inType = TypePrev[sm];
                     }
                 }
@@ -213,12 +233,15 @@ namespace Rill
                     Mud[s] = 0f;
                     Type[s] = 0;
                     Vel[s] = float2.zero;
+                    Age[s] = 0f;
                 }
                 else
                 {
                     Mud[s] = (MudPrev[s] * kept + mudIn) / v1;
                     Depth[s] = v1 / area;
                     if (TypePrev[s] == 0 || v0 <= 1e-9f) Type[s] = inType != 0 ? inType : TypePrev[s];
+                    // A setting liquid keeps its age wherever it runs (mixed by volume): a pour sets as one.
+                    if (Cures) Age[s] = (AgePrev[s] * kept + ageIn) / v1;
                     // Net flow through the faces (m³ per step) over the wet cross-section → m/s.
                     var h = math.max(math.min(v1 / area, Ceil[s] - Floor[s]), LiquidTuning.VelocityDepth);
                     var fx = (f.x - f.y) * Dt + dirIn[1] - dirIn[0];
@@ -253,6 +276,7 @@ namespace Rill
         /// <summary>Rain now (m of water per second on open ground).</summary>
         public float Rain;
         public byte Water;
+        [ReadOnly] public NativeArray<LiquidTraitsData> Traits;
 
         private const int MS = LiquidField.MaxSpans;
 
@@ -270,7 +294,9 @@ namespace Rill
             var changed = 0f;
             var top = c * MS + n - 1;
             var sky = Ceil[top] > LiquidMath.Sky * 0.5f;
-            if (sky && Rain > 0f)
+            // Rain lands on what is there; a liquid that takes none lets it run off (it is lost).
+            var takesRain = Depth[top] <= 0f || Type[top] == 0 || Traits[Type[top] - 1].TakesRain != 0;
+            if (sky && Rain > 0f && takesRain)
             {
                 var add = Rain * Dt;
                 var d = Depth[top];
@@ -286,9 +312,12 @@ namespace Rill
                 if (d <= 0f) continue;
                 int kind = Kind[s];
                 var take = 0f;
-                if (kind != 0) take = math.min(d, math.min(Rate(kind) * Dt, math.max(0f, Capacity(kind) - moist)));
+                var traits = Type[s] != 0 ? Traits[Type[s] - 1] : default;
+                if (kind != 0 && (Type[s] == 0 || traits.Soaks != 0))
+                    take = math.min(d, math.min(Rate(kind) * Dt, math.max(0f, Capacity(kind) - moist)));
                 // Only a film dries off (a pond's loss would be invisible, and the liquid's mass stays exact).
-                if (k == n - 1 && sky && Rain <= 0f && d < LiquidTuning.DryingFilm && Type[s] == Water) take += math.min(d - take, LiquidTuning.Evaporation * Dt);
+                if (k == n - 1 && sky && Rain <= 0f && d < LiquidTuning.DryingFilm && Type[s] != 0 && traits.Evaporates != 0)
+                    take += math.min(d - take, LiquidTuning.Evaporation * Dt);
                 if (take <= 0f) continue;
                 moist += kind != 0 ? math.min(take, Rate(kind) * Dt) : 0f;
                 d -= take;
@@ -304,7 +333,7 @@ namespace Rill
             }
 
             Moist[c] = math.max(0f, moist - LiquidTuning.GroundDrainRate * Dt);
-            if (sky && Rain > 0f && Depth[top] > LiquidField.WetDepth) changed = math.max(changed, Rain * Dt);
+            if (sky && Rain > 0f && takesRain && Depth[top] > LiquidField.WetDepth) changed = math.max(changed, Rain * Dt);
             // Slow changes (a pond sinking into soil, drizzle) add up per column; once they amount to something the tile
             // wakes for a moment, so the surface, the cells and the sky map follow instead of going stale.
             if (changed <= 0f) return;
@@ -462,6 +491,8 @@ namespace Rill
         [ReadOnly] public NativeArray<float> Foam;
         [ReadOnly] public NativeArray<byte> Type;
         [WriteOnly] public NativeArray<half4> Flow, Shape, Kind;
+        /// <summary>Per type (index = type − 1): its channel of the kind map (<see cref="LiquidField.SetKindSlot"/>).</summary>
+        [ReadOnly] public NativeArray<byte> Slots;
         public int SizeX, SizeZ;
         public float VoxelSize;
         public byte Water, Rain;
@@ -495,7 +526,7 @@ namespace Rill
             var type = Type[s];
             if (type == Rain && Rain != 0 && Water != 0) type = Water;
             var kind = float4.zero;
-            kind[math.clamp(type - 1, 0, Kinds - 1)] = w;
+            kind[type > 0 ? Slots[type - 1] : 0] = w;
             Kind[c] = (half4)kind;
         }
 
@@ -901,6 +932,53 @@ namespace Rill
             Mud[s] = was + depth > 0f ? (Mud[s] * was + mud * depth) / (was + depth) : mud;
             Depth[s] = was + depth;
             if (Type[s] == 0) Type[s] = type;
+        }
+    }
+
+    /// <summary>
+    /// Liquids that set (<see cref="LiquidTraits.CureSeconds"/>): every layer of such a liquid ages; one that has lain long
+    /// enough leaves the field and is reported, for the host to make solid. Wakes the tiles it changed.
+    /// </summary>
+    [BurstCompile]
+    public struct LiquidCureJob : IJobParallelFor
+    {
+        [ReadOnly] public NativeArray<byte> Count;
+        [ReadOnly] public NativeArray<float> Floor;
+        [ReadOnly] public NativeArray<LiquidTraitsData> Traits;
+        [NativeDisableParallelForRestriction] public NativeArray<float> Depth, Mud, Age, Activity;
+        [NativeDisableParallelForRestriction] public NativeArray<byte> Type, Wake;
+        public NativeList<LiquidCured>.ParallelWriter Cured;
+        public int SizeX, TilesX, TileSize;
+        public float Dt, VoxelSize;
+
+        public void Execute(int c)
+        {
+            int n = Count[c];
+            for (var k = 0; k < n; k++)
+            {
+                var s = c * LiquidField.MaxSpans + k;
+                var d = Depth[s];
+                var t = Type[s];
+                if (d <= 0f || t == 0) continue; // a film too thin to flow sets too
+                var cure = Traits[t - 1].CureSeconds;
+                if (cure <= 0f) continue;
+                var age = Age[s] + Dt;
+                if (age < cure)
+                {
+                    Age[s] = age;
+                    continue;
+                }
+
+                Cured.AddNoResize(new LiquidCured { Column = c, Floor = Floor[s], Volume = d * VoxelSize * VoxelSize, Type = t });
+                Depth[s] = 0f;
+                Mud[s] = 0f;
+                Type[s] = 0;
+                Age[s] = 0f;
+                Activity[c] = math.max(Activity[c], d);
+                var x = c % SizeX;
+                var z = c / SizeX;
+                Wake[z / TileSize * TilesX + x / TileSize] = 1;
+            }
         }
     }
 }
