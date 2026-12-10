@@ -1,0 +1,23 @@
+# The package's own test pyramid, on the self-hosted Mac (the local Unity and its licence).
+# Only on pushes to main and by hand: never on pull requests — a self-hosted runner must not run code from a fork.
+name: Tests
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: unity-tests
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: [self-hosted, macOS, unity]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: EditMode tests
+        run: ./.github/run-tests.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: artifacts~

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1
+
+- **Its own test pyramid, run on every push** (`.github/workflows/test.yml`, a self-hosted Mac, `.github/run-tests.sh`;
+  never on pull requests). `LiquidMathTests`: the flux job's x^(4/3) against the library's (moved here from the game).
+  63 tests.
+- **Fix: the package declares the Terrain module** (`com.unity.modules.terrain`): `HeightGround.FromTerrain` takes a
+  `Terrain`, so in a project without that module Rill did not compile.
+
 ## 0.2.0
 
 Liquids that behave each their own way — a glue that clings and sets, an oil that dries — and a little faster.
