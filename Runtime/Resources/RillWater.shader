@@ -188,18 +188,29 @@ Shader "Rill/Water"
 
                 // A film barely shows its drift; a stream a few centimetres deep shows all of it.
                 half3 tn = DetailNormal(input.positionWS, flow * saturate(depth / 0.03) * (1.0h - falling));
-                // Falling water: streaks running down it, faster the further it has fallen (sampled everywhere — texture
-                // derivatives are not defined inside a branch — and blended in by the curtain's flag).
+                // Falling water: streaks running down it (sampled everywhere — texture derivatives are not defined inside a
+                // branch — and blended in by the curtain's flag). They are carried by the time the water here left the
+                // lip: the curtain's rows are steps of falling time (their drop goes with its square), so the streaks run
+                // down and stretch as the water speeds up, and look the same however long the game has run. (Carried by
+                // the clock times a speed that grew down the fall, they were sheared into ever finer bands across it as
+                // the minutes went by: a texture, not water. 0.3.0)
                 float fallAcross = dot(input.positionWS.xz, float2(-input.data.y, input.data.x));
-                float2 fq = float2(fallAcross * 0.9, input.positionWS.y * 0.28 + RillTime() * (0.8 + input.data.z * 0.7));
-                half3 fallN = SampleWaves(fq) * half3(2, 2, 1) + SampleWaves(fq * float2(2.3, 1.7) + 0.37) * half3(1.5, 1.5, 0);
-                tn = normalize(lerp(tn, fallN, falling));
-                // The curtain is strands of water, not a sheet: dense at the lip, torn apart toward its foot, whiter where it
-                // has broken up.
                 float fallT = RillTime();
-                float strands = WaterValueNoise(float2(fallAcross * 4.0, input.positionWS.y * 0.7 + fallT * 3.0)) * 0.65
-                                + WaterValueNoise(float2(fallAcross * 9.0 + 3.1, input.positionWS.y * 1.3 + fallT * 4.6)) * 0.35;
-                foamIn = (half)lerp(foamIn, smoothstep(0.3, 0.85, strands) * (0.35 + 0.55 * input.data.z), falling);
+                float flight = fallT - input.data.z * 0.6;
+                // the streaks waver as they fall (a straight, even comb of them read as a corrugated texture, 0.3.0)
+                fallAcross += (WaterValueNoise(float2(fallAcross * 0.8 + 7.3, flight * 0.9)) - 0.5) * 0.45;
+                float2 fq = float2(fallAcross * 0.9, flight * 1.4);
+                half3 fallN = SampleWaves(fq) * half3(1.2, 1.2, 1) + SampleWaves(fq * float2(2.3, 1.7) + 0.37) * half3(0.8, 0.8, 0);
+                tn = normalize(lerp(tn, fallN, falling));
+                // The curtain is a sheet of water: translucent, with long streaks running down it, whiter toward its foot.
+                // Nothing in it is cut out or switched on and off: drawn as strands cut out of a noise, it read as a comb
+                // of separate bars whose edges flickered as the noise ran down (0.3.0). The streaks are a smooth noise
+                // stretched along the fall; the fine one fades out where the pixels could not hold it.
+                float coarse = WaterValueNoise(float2(fallAcross * 2.2, flight * 1.2));
+                float fine = WaterValueNoise(float2(fallAcross * 6.5 + 3.1, flight * 2.6 + 5.3));
+                float fineHeld = saturate(1.0 - fwidth(fallAcross * 6.5) * 1.5);
+                float strands = smoothstep(0.15, 0.85, coarse) * 0.65 + lerp(0.5, fine, fineHeld) * 0.35;
+                foamIn = (half)lerp(foamIn, saturate(lerp(0.12, 0.6, input.data.z) + (strands - 0.5) * 0.9), falling);
                 // Where the water breaks over the lip it froths: a white band along the top of the curtain, wider here and
                 // narrower there (and drifting), so the lip is never a ruled line.
                 half lipFroth = falling * (half)(1.0 - smoothstep(0.0, 0.1 + 0.22 * WaterValueNoise(float2(fallAcross * 3.1, fallT * 0.6)), input.data.z))
@@ -237,10 +248,10 @@ Shader "Rill/Water"
                 // A curtain is torn at its sides and thins toward its foot.
                 if (falling > 0.5h)
                 {
-                    // edge.x = how much water falls here: a full sheet is dense at the lip, a trickle a few strands.
-                    // It thins out to nothing where less and less falls (toward its ends): no straight side, no veil left.
-                    edgeMask = (half)(smoothstep(0.25, 0.7, strands - 0.15 + saturate(input.edge.x) * (0.9 - 0.4 * input.data.z))
-                                      * smoothstep(0.0, 0.35, input.edge.x));
+                    // edge.x = how much water falls here: a full flow falls as one sheet; where less and less falls (toward
+                    // its ends) it fades out. Only a thin flow tears near its foot — softly, along the streaks.
+                    half breakup = (half)(saturate(input.data.z * 1.3 - 0.3) * (1.0 - saturate(input.edge.x * 1.4)));
+                    edgeMask = (half)(smoothstep(0.0, 0.3, input.edge.x) * (1.0 - breakup * smoothstep(0.6, 0.3, strands)));
                 }
                 // Muddiness of open water from the smooth, eased map (normalised by the film): the colour drifts between
                 // clear and muddy instead of switching per vertex.
@@ -355,7 +366,9 @@ Shader "Rill/Water"
                 // Open water takes its thickness from the smooth depth map: the distance between the water's and the ground's
                 // meshes has a kink along every edge of both, which showed in thin water as lines along the grid.
                 half thick = (half)lerp(saturate(vertical / max(_ShoreFade, 1e-3)), saturate(depth / max(_ShoreFade, 1e-3)), fromMap);
-                half alpha = under ? 0.9h : edgeMask * lerp(lerp(thick, 0.7h + 0.3h * thick, open), 0.4h + 0.45h * (half)strands, falling);
+                // falling water: glassy at the lip (the rock shows through), aerated and dense toward its foot
+                half fallAlpha = (half)saturate(lerp(0.4, 0.82, input.data.z) + (strands - 0.5) * 0.5);
+                half alpha = under ? 0.9h : edgeMask * lerp(lerp(thick, 0.7h + 0.3h * thick, open), fallAlpha, falling);
                 alpha = max(alpha, foam * 0.85h * edgeMask * (1.0h - falling)); // white water is opaque, not glass
                 alpha = max(alpha, lipFroth * 0.8h * edgeMask);
                 // The shoreline: where the sheet runs into the ground it is cut by the ground's triangles — a polyline of

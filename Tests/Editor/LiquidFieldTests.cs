@@ -285,6 +285,94 @@ namespace Rill.Tests
             Assert.That(rain + clear, Is.EqualTo(f.TotalVolume()).Within(1e-3f));
         }
 
+        // ------------------------------------------------------------------ evaporation (0.3.0)
+
+        /// <summary>Open surface (m²): the columns whose top span holds liquid.</summary>
+        private static float WetArea(LiquidField f)
+        {
+            var n = 0;
+            for (var c = 0; c < f.Count.Length; c++)
+                if (f.Count[c] > 0 && f.Depth[c * LiquidField.MaxSpans + f.Count[c] - 1] > LiquidTuning.DryingFilm) n++;
+            return n * Cell * Cell;
+        }
+
+        private static LiquidField SettledPond(HeightGround g, byte type, float volume)
+        {
+            var f = g.Field(Cell, Rates, Water, Rain);
+            f.Add(9, 9, 2.1f, type, volume);
+            Run(f, 20f);
+            return f;
+        }
+
+        [TestCase(0.01f)]
+        [TestCase(0.02f)]
+        [TestCase(0.04f)]
+        public void UnderTheSun_APondSinks_AtTheEvaporationRate(float perMinute)
+        {
+            using var g = Bowl(20, 3f, 1f); // sealed rock: nothing soaks away
+            using var f = SettledPond(g, Water, 2f);
+            var before = f.TotalVolume();
+            var area = WetArea(f);
+            f.EvaporationMetersPerMinute = perMinute;
+            Run(f, 30f);
+            var lost = before - f.TotalVolume();
+            var expected = perMinute * 0.5f * area; // half a minute over the pond's surface
+            Assert.That(lost, Is.EqualTo(expected).Within(expected * 0.2f), $"{lost:0.000} m³ gone, {expected:0.000} expected ({area:0.0} m² open)");
+        }
+
+        [Test]
+        public void WithoutTheSun_APondKeepsItsWater_AsBefore()
+        {
+            using var g = Bowl(20, 3f, 1f);
+            using var f = SettledPond(g, Water, 2f);
+            var before = f.TotalVolume();
+            Run(f, 30f); // EvaporationMetersPerMinute = 0, the default: only thin films dry off
+            Assert.That(f.TotalVolume(), Is.EqualTo(before).Within(before * 2e-3f));
+        }
+
+        [Test]
+        public void Oil_DoesNotEvaporate()
+        {
+            using var g = Bowl(20, 3f, 1f);
+            using var f = SettledPond(g, Oil, 1f);
+            var oil = f.Total(Oil);
+            f.EvaporationMetersPerMinute = 0.05f;
+            Run(f, 30f);
+            Assert.That(f.Total(Oil), Is.EqualTo(oil).Within(oil * 1e-3f), "a liquid that does not evaporate stays");
+        }
+
+        [Test]
+        public void NothingEvaporates_WhileItRains()
+        {
+            using var g = Bowl(20, 3f, 1f);
+            using var f = SettledPond(g, Water, 1f);
+            var before = f.TotalVolume();
+            f.EvaporationMetersPerMinute = 0.05f;
+            Run(f, 10f, 0.01f); // a drizzle
+            Assert.Greater(f.TotalVolume(), before, "the rain adds, the sun takes nothing");
+        }
+
+        [Test]
+        public void TheSun_DriesSoakedGround()
+        {
+            using var g = Bowl(20, 3f, 0.5f, 1); // soil: it soaks the rain up
+            using var wet = g.Field(Cell, Rates, Water, Rain);
+            using var sunny = g.Field(Cell, Rates, Water, Rain);
+            Run(wet, 20f, 0.12f);
+            Run(sunny, 20f, 0.12f);
+            sunny.EvaporationMetersPerMinute = 0.05f;
+            Run(wet, 60f);
+            Run(sunny, 60f);
+            float Moist(LiquidField f)
+            {
+                var m = 0f;
+                for (var c = 0; c < f.Moist.Length; c++) m += f.Moist[c];
+                return m;
+            }
+
+            Assert.Less(Moist(sunny), Moist(wet) * 0.9f, "the ground in the sun holds less of the rain");
+        }
+
         // ------------------------------------------------------------------ more than one liquid
 
         [Test]
@@ -447,6 +535,84 @@ namespace Rill.Tests
             foreach (var v in verts)
                 if (v.Edge.y > 1.5f) falling++;
             Assert.Greater(falling, 8, "a curtain of falling water is drawn at the ledge");
+        }
+
+        /// <summary>The curtain's triangles: their face normal by the winding Unity draws (clockwise is the front) and
+        /// the way the water is thrown there (data.xy).</summary>
+        private static List<(Vector3 face, Vector2 thrown)> CurtainFaces(LiquidField f, int chunk)
+        {
+            var list = new List<int3>();
+            for (var oy = -chunk; oy < 64; oy += chunk)
+            for (var oz = 0; oz < f.SizeZ; oz += chunk)
+            for (var ox = 0; ox < f.SizeX; ox += chunk)
+                list.Add(new int3(ox, oy, oz));
+            var origins = new NativeArray<int3>(list.ToArray(), Allocator.TempJob);
+            var counts = new NativeArray<int>(list.Count, Allocator.TempJob);
+            var bounds = new NativeArray<float3x2>(list.Count, Allocator.TempJob);
+            var data = Mesh.AllocateWritableMeshData(list.Count);
+            new LiquidSheetJob
+            {
+                Count = f.Count, Type = f.Type, Floor = f.Floor, Ceil = f.Ceil, Depth = f.Depth, Mud = f.Mud, Vel = f.Velocity,
+                Flux = f.Flux, Target = f.Target, ChunkOrigins = origins, SizeX = f.SizeX, SizeZ = f.SizeZ, ChunkSize = chunk,
+                VoxelSize = f.Cell, Water = f.WaterType, Rain = f.RainType, Output = data, IndexCounts = counts, Bounds = bounds,
+            }.Schedule(list.Count, 1).Complete();
+            var faces = new List<(Vector3, Vector2)>();
+            for (var i = 0; i < list.Count; i++)
+            {
+                var verts = data[i].GetVertexData<LiquidVertex>();
+                var index = data[i].GetIndexData<int>();
+                for (var t = 0; t + 2 < counts[i]; t += 3)
+                {
+                    LiquidVertex a = verts[index[t]], b = verts[index[t + 1]], c = verts[index[t + 2]];
+                    if (a.Edge.y < 1.5f || b.Edge.y < 1.5f || c.Edge.y < 1.5f) continue;
+                    // Unity: a triangle wound clockwise (seen from where its normal points) is the front.
+                    var face = Vector3.Cross((Vector3)(b.Position - a.Position), (Vector3)(c.Position - a.Position));
+                    faces.Add((face.normalized, new Vector2(a.Data.x, a.Data.y)));
+                }
+            }
+
+            data.Dispose();
+            origins.Dispose();
+            counts.Dispose();
+            bounds.Dispose();
+            return faces;
+        }
+
+        /// <summary>
+        /// Every ribbon of a curtain faces the way the water is thrown, along the whole lip — whichever way the ledge
+        /// runs. (Wound alike, every second one showed its back: the shader turned its normal away, and the curtain was
+        /// drawn in alternate mirror-bright bands.)
+        /// </summary>
+        [TestCase(0)]
+        [TestCase(1)]
+        [TestCase(2)]
+        public void ACurtain_FacesTheWayItsWaterIsThrown_AllAlongItsLip(int way)
+        {
+            // A terrace three metres over a floor, the drop facing +x, −x or +z; a spring on the terrace.
+            const int n = 32;
+            float H(int x, int z) => way switch
+            {
+                0 => x < 14 ? 3f + (14 - x) * 0.02f : 0f,
+                1 => x > 17 ? 3f + (x - 17) * 0.02f : 0f,
+                _ => z < 14 ? 3f + (14 - z) * 0.02f : 0f,
+            };
+            using var g = new HeightGround(n, n, (x, z) => H(x, z));
+            using var f = g.Field(Cell, Rates, Water, Rain);
+            Run(f, 25f, 0f, () =>
+            {
+                for (var k = 8; k < 24; k++)
+                {
+                    int x = way == 0 ? 3 : way == 1 ? 28 : k, z = way == 2 ? 3 : k;
+                    f.Add(x, z, g.Height(x, z) + 0.01f, Water, 0.06f * Cell / LiquidField.TickRate);
+                }
+            });
+
+            var faces = CurtainFaces(f, 16);
+            Assert.Greater(faces.Count, 12, "a curtain is drawn");
+            var away = 0;
+            foreach (var (face, thrown) in faces)
+                if (face.x * thrown.x + face.z * thrown.y <= 0f) away++;
+            Assert.AreEqual(0, away, $"{away} of {faces.Count} curtain triangles show their back to the way the water falls");
         }
 
         [Test]

@@ -497,11 +497,25 @@ namespace Rill
                     verts.Add(Falling(o, centre + centreOut * (centreThrow / VoxelSize * t), math.lerp(top, bottom, t * t), centreOut, mud, type, t, centreStrength));
                 }
 
+                // Every ribbon faces the way the water is thrown. Its strip runs from the edge to the centre or the other
+                // way, depending on the side of the block: wound alike, every second ribbon showed its back to the eye,
+                // the shader turned its normal away, and the curtain was drawn in alternate mirror-bright bands — a
+                // corrugated texture that flickered as the water moved (0.3.0).
+                var along = centre - edge;
+                var faces = along.y * edgeOutward.x - along.x * edgeOutward.y >= 0f;
                 for (var r = 0; r < rows; r++)
                 {
                     var i = first + r * 2;
-                    tris.Add(i); tris.Add(i + 1); tris.Add(i + 3);
-                    tris.Add(i); tris.Add(i + 3); tris.Add(i + 2);
+                    if (faces)
+                    {
+                        tris.Add(i); tris.Add(i + 1); tris.Add(i + 3);
+                        tris.Add(i); tris.Add(i + 3); tris.Add(i + 2);
+                    }
+                    else
+                    {
+                        tris.Add(i); tris.Add(i + 3); tris.Add(i + 1);
+                        tris.Add(i); tris.Add(i + 2); tris.Add(i + 3);
+                    }
                 }
             }
         }

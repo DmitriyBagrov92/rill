@@ -25,6 +25,15 @@ namespace Rill
         public int SizeX, SizeZ, TilesX, TileSize;
         public float Dt, VoxelSize;
         public byte Water, Rain;
+        /// <summary>
+        /// The snapshot the apply job mixes from (<see cref="LiquidSnapshotJob"/>), taken here for the column on the way:
+        /// the fluxes leave mud, type and age as they are, and a pass of its own over every column cost a tenth of a tick.
+        /// </summary>
+        [ReadOnly] public NativeArray<float> Mud, Age;
+        [NativeDisableParallelForRestriction] public NativeArray<float> MudPrev, AgePrev;
+        [NativeDisableParallelForRestriction] public NativeArray<byte> TypePrev;
+        /// <summary>Some liquid sets: ages travel with the liquid too.</summary>
+        public bool Cures;
 
         private const int MS = LiquidField.MaxSpans;
 
@@ -34,6 +43,16 @@ namespace Rill
             var x = c % SizeX;
             var z = c / SizeX;
             int n = Count[c];
+            for (var k = 0; k < n; k++)
+            {
+                MudPrev[c * MS + k] = Mud[c * MS + k];
+                TypePrev[c * MS + k] = Type[c * MS + k];
+            }
+
+            if (Cures)
+                for (var k = 0; k < n; k++)
+                    AgePrev[c * MS + k] = Age[c * MS + k];
+
             var area = VoxelSize * VoxelSize;
             var tile = z / LiquidField.TileSize * TilesX + x / LiquidField.TileSize;
             for (var k = 0; k < n; k++)
@@ -262,7 +281,8 @@ namespace Rill
 
     /// <summary>
     /// Rain into every span open to the sky, soaking into turf / spoil / soil floors (up to what the ground holds; it drains
-    /// slowly), slow evaporation of open pools. Wakes the tiles whose liquid changed.
+    /// slowly), thin films drying off, and — at the host's <see cref="Evaporation"/> — open water evaporating, pools too,
+    /// and the ground under the sky drying. Wakes the tiles whose liquid changed.
     /// </summary>
     [BurstCompile]
     public struct LiquidSoakJob : IJobParallelFor
@@ -275,6 +295,8 @@ namespace Rill
         public float Dt;
         /// <summary>Rain now (m of water per second on open ground).</summary>
         public float Rain;
+        /// <summary>Evaporation now (m of water per second from open water under the sky; 0: films only).</summary>
+        public float Evaporation;
         public byte Water;
         [ReadOnly] public NativeArray<LiquidTraitsData> Traits;
 
@@ -318,6 +340,9 @@ namespace Rill
                 // Only a film dries off (a pond's loss would be invisible, and the liquid's mass stays exact).
                 if (k == n - 1 && sky && Rain <= 0f && d < LiquidTuning.DryingFilm && Type[s] != 0 && traits.Evaporates != 0)
                     take += math.min(d - take, LiquidTuning.Evaporation * Dt);
+                // The host's sun on open water: a pond sinks, a puddle dries (a liquid that evaporates, under the sky, dry weather).
+                if (k == n - 1 && sky && Rain <= 0f && Evaporation > 0f && Type[s] != 0 && traits.Evaporates != 0)
+                    take += math.min(d - take, Evaporation * Dt);
                 if (take <= 0f) continue;
                 moist += kind != 0 ? math.min(take, Rate(kind) * Dt) : 0f;
                 d -= take;
@@ -332,7 +357,8 @@ namespace Rill
                 changed = math.max(changed, take);
             }
 
-            Moist[c] = math.max(0f, moist - LiquidTuning.GroundDrainRate * Dt);
+            var drying = sky && Rain <= 0f ? Evaporation * LiquidTuning.GroundEvaporationShare : 0f; // the sun dries the soaked ground too
+            Moist[c] = math.max(0f, moist - (LiquidTuning.GroundDrainRate + drying) * Dt);
             if (sky && Rain > 0f && takesRain && Depth[top] > LiquidField.WetDepth) changed = math.max(changed, Rain * Dt);
             // Slow changes (a pond sinking into soil, drizzle) add up per column; once they amount to something the tile
             // wakes for a moment, so the surface, the cells and the sky map follow instead of going stale.

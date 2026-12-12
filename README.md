@@ -24,8 +24,9 @@ shader is for URP.
 | | |
 |---|---|
 | ![A stream down a valley, two waterfalls, a pond](Documentation~/images/valley.png) | The demo valley: a spring at its head, the stream finds its own way down, goes over a ledge in two falls and fills the hollow below. |
-| ![The falls from closer](Documentation~/images/falls.png) | Where the stream goes over the ledge the sheet ends on the lip and the water is drawn falling; it churns white where it lands and runs on. |
+| ![The falls from closer](Documentation~/images/falls.png) | Where the stream goes over the ledge the sheet ends on the lip and the water is drawn falling: a translucent curtain with white streaks running down it, faster as it falls; it churns white where it lands and runs on. |
 | ![After a shower](Documentation~/images/shower.png) | After a shower with no spring at all: the run-off has gathered into the stream, puddles stand in the hollows of the upper ground, the pond is full and overflows down the valley. |
+| ![The same valley after four minutes of sun](Documentation~/images/sun.png) | The same valley four minutes of sun after that shower (`EvaporationMetersPerMinute` 0.03): the puddles of the upper ground have dried up and the pond has sunk. Without the sun they would stand as long as the field runs. |
 | ![Glue on the valley's bank](Documentation~/images/glue.png) | A second liquid with traits of its own (`LiquidTraits`): a grey glue poured on the bank. A film of it clings to the slope and only the excess runs; it takes no rain, does not soak in; ten seconds after it was poured it sets and leaves the water (`LiquidField.Cured`). |
 
 (The package itself on bare ground — the sample scene, a sun. Nothing is drawn in afterwards.)
@@ -142,6 +143,17 @@ foreach (var c in field.Cured)   // what set during that Step: it has left the f
 A film thinner than `StickDepth` holds on a wall; only what lies over it runs. A setting liquid's age travels with it
 (a pour sets as one); a fresh portion makes a layer younger by its share; pumped out before it sets, nothing sets.
 
+### The sun: evaporation
+
+Give the field your sun and it dries: open water of a type that evaporates (`LiquidTraits.Evaporates` — water by
+default) loses depth at the rate you set, so puddles dry and ponds sink, and soaked ground under the sky dries at half
+that. Never while it rains, never under a roof. Left at 0 (the default) only thin films dry off, as before.
+
+```csharp
+// e.g. a few centimetres an hour of sunshine, scaled to your clock
+field.EvaporationMetersPerMinute = peak * Mathf.Max(0f, sun.y) * (1f - cloudCover);
+```
+
 A ground shader can join in: include `Packages/dev.rill.water/Runtime/Shaders/RillWater.hlsl` and call
 `RillGroundFilm` (the thinnest water is not a sheet but wet, glossy ground), `RillRainRipples`, `RillSkyExposure`
 (what the sky reaches). Set `LiquidMaps.Rain` (0..1) for raindrop rings.
@@ -181,7 +193,8 @@ from the flow going over it. Water under a roof keeps simpler per-body quads.
 slope, depth, white water, which liquid) are read through cubic filters, so outlines are curves and no cell, triangle
 or chunk shows. Refraction and Beer–Lambert absorption by the real thickness of water along the view ray, Fresnel
 reflection, a sun glint, detail waves carried along the flow, raindrop rings, foam where water lands, runs fast or
-riffles over a shallow bed.
+riffles over a shallow bed. A fall's curtain is a translucent sheet, glassy at the lip and whiter toward its foot, with
+streaks carried by the time the water left the lip — so they run down it and stretch as it speeds up.
 
 ## What it costs
 
@@ -189,12 +202,25 @@ In the game it was written for (an Apple-silicon laptop, Burst): one tick of a 1
 100 tiles awake in a cloudburst takes about 0.75 ms (measured in the Editor with Burst safety checks off); the usual
 case — a few streams and ponds — a fraction of that; still water nothing. Ticks are 60 a second, two substeps each.
 
+0.3.0 against 0.2.1, both in one run on the same 128 × 128 landscape (hills, two pits, three soils; ten seconds of a
+cloudburst, then twenty dry), medians of nine rounds:
+
+| ms a tick | 0.2.1 | 0.3.0 | |
+|---|---|---|---|
+| cloudburst | 0.311 | 0.293 | ×0.94 |
+| dry, no sun | 0.226 | 0.209 | ×0.93, the same water to the bit |
+| dry, a high sun | 0.226 | 0.199 | ×0.88 |
+
+(The flux job takes the snapshot the apply job mixes from, and a tick's jobs wait for each other on the workers: three
+waits a tick instead of seven.)
+
 ## Limits
 
 - It is shallow water in layers: a height of water per gap. No breaking waves, splashes or spray of its own (the fall's
   curtain and the foam are drawn; add particles where `LiquidField.Falls` says water lands).
 - At most six gaps one above another in a column; a fixed grid, made once.
 - The tuning (`LiquidTuning`) is constants: change them in the source.
+- Evaporation is one rate for the whole field (the sun is the host's): no shade of its own but a roof over the water.
 - The maps for shaders are globals: one field is drawn at a time.
 - The water shader is URP (Forward), with Opaque and Depth textures.
 
@@ -204,8 +230,11 @@ case — a few streams and ponds — a fraction of that; still water nothing. Ti
 is lost but what dries off thin films; a sheet on three slopes runs at Manning's speed; water poured into one shaft
 rises in the other; ground raised under a pond lifts it, a ditch drains it; rain stands on rock, soaks into soil,
 turf drinks it; rain muddies groundwater; oil and water do not mix and oil runs slower; pumping and wading; still water
-sleeps and wakes; a pond is drawn as one level sheet whatever the chunk size; a fall is drawn and churns; the shader
-map shows water where it stands and gives a bank beside it the water's level; the same run twice is the same to the bit.
+sleeps and wakes; a pond is drawn as one level sheet whatever the chunk size; a fall is drawn and churns, and every
+ribbon of its curtain faces the way the water is thrown (three ledges); the shader
+map shows water where it stands and gives a bank beside it the water's level; the same run twice is the same to the bit;
+under the sun a pond sinks at the evaporation rate (three rates), without it keeps its water, oil does not evaporate,
+nothing does while it rains, and the sun dries soaked ground.
 `Tests/Editor/LiquidTraitsTests.cs` measures the traits: a glue film holds on three slopes and its excess runs, it does
 not soak into three soils or take rain, an oil made to dry dries and water made not to does not, a liquid sets on time
 and to the volume (also while the ground under it is rebuilt), a fresh pour makes it younger, pumped out it does not set,

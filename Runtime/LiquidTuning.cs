@@ -60,6 +60,9 @@ namespace Rill
         /// <summary>Films thinner than <see cref="DryingFilm"/> dry off at this rate under a clear sky.</summary>
         public const float Evaporation = 0.0006f / 60f;
         public const float DryingFilm = 0.005f;
+        /// <summary>Of <see cref="LiquidField.EvaporationMetersPerMinute"/>, the share soaked ground under the sky loses (it
+        /// dries slower than open water).</summary>
+        public const float GroundEvaporationShare = 0.5f;
         /// <summary>Soaking, drying and rain wake a column's tile (and are reported) once they have changed it by this much (m) in all.</summary>
         public const float SoakWake = 0.001f;
 

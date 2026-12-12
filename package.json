@@ -1,6 +1,6 @@
 {
   "name": "dev.rill.water",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "displayName": "Rill — water over terrain",
   "description": "Real-time water for Unity: layered shallow water on a grid of columns — it runs downhill, gathers in hollows, fills pits and caves, spills over ledges, levels and sloshes — with rain, soaking ground, several liquids, a seamless surface mesh, waterfalls and foam. Independent of how the ground is made.",
   "unity": "6000.0",

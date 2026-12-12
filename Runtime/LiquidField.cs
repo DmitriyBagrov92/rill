@@ -218,6 +218,8 @@ namespace Rill
         public NativeArray<float> Depth => _depth;
         public NativeArray<byte> Type => _type;
         public NativeArray<float> Mud => _mud;
+        /// <summary>Water soaked into the ground under each column (m), per column (not per span).</summary>
+        public NativeArray<float> Moist => _moist;
         public NativeArray<float2> Velocity => _vel;
         public NativeArray<float4> Flux => _flux;
         public NativeArray<int4> Target => _target;
@@ -614,6 +616,14 @@ namespace Rill
         /// <summary>Dev tools and tests: while set, <see cref="Step"/> does nothing (the state is frozen; <see cref="StepTicks"/> still runs).</summary>
         public bool Paused { get; set; }
 
+        /// <summary>
+        /// Evaporation (m of water a minute) the host's sun drives: open water of a liquid that evaporates
+        /// (<see cref="LiquidTraits.Evaporates"/>) under the sky loses depth at this rate — ponds sink and puddles dry, not
+        /// only films — and the ground under the sky dries at <see cref="LiquidTuning.GroundEvaporationShare"/> of it. Never
+        /// while it rains, never under a roof. 0 (the default): only thin films dry off, as before.
+        /// </summary>
+        public float EvaporationMetersPerMinute { get; set; }
+
         /// <summary>Fixed ticks run so far.</summary>
         public int TickCount => _tick;
 
@@ -648,6 +658,7 @@ namespace Rill
                     Count = _count, Ceil = _ceil, Depth = _depth, Type = _type, Mud = _mud, Kind = _kind, Moist = _moist,
                     Activity = _activity, Debt = _soakDebt, Wake = _wake, SizeX = _sx, TilesX = _tilesX, TileSize = TileSize,
                     Dt = _surfaceDt, Rain = rainMetersPerMinute / 60f, Water = _water != 0 ? _water : (byte)1, Traits = _traits,
+                    Evaporation = Mathf.Max(0f, EvaporationMetersPerMinute) / 60f,
                 }.Schedule(_cols, 256).Complete();
                 _surfaceDt = 0f;
             }
@@ -658,6 +669,10 @@ namespace Rill
 
             var sub = dt / Substeps;
             var moved = 0f;
+            // The jobs of a tick wait for each other on the worker threads, not on the main one: it waits only for each
+            // substep's fluxes (the tiles they wake decide the next jobs' columns) and for the tiles' stats at the end.
+            // (Each wait costs a round trip to the workers: seven a tick were a tenth of it and more, 0.3.0.)
+            var applied = default(JobHandle);
             for (var k = 0; k < Substeps; k++)
             {
                 new LiquidFluxJob
@@ -666,24 +681,30 @@ namespace Rill
                     FlowRates = _flowRates, Traits = _traits, Flux = _flux, Target = _target, Wake = _wake,
                     SizeX = _sx, SizeZ = _sz, TilesX = _tilesX, TileSize = TileSize, Dt = sub, VoxelSize = _vs,
                     Water = _water, Rain = _rain,
-                }.Schedule(_active.Length, 32).Complete();
+                    Mud = _mud, Age = _age, MudPrev = _mudPrev, TypePrev = _typePrev, AgePrev = _agePrev, Cures = _anyCure,
+                }.Schedule(_active.Length, 32, applied).Complete();
 
-                // Liquid flowing over a tile border wakes the tile it flows into before anything is applied.
-                if (TakeWakes()) BuildActiveList();
+                // Liquid flowing over a tile border wakes the tile it flows into before anything is applied. (Its columns
+                // were not in the fluxes' list: the snapshot is taken again, for all of them.)
+                var snapshot = default(JobHandle);
+                if (TakeWakes())
+                {
+                    BuildActiveList();
+                    snapshot = new LiquidSnapshotJob
+                        {
+                            Columns = _active.AsArray(), Count = _count, Mud = _mud, Type = _type, MudPrev = _mudPrev, TypePrev = _typePrev,
+                            Age = _age, AgePrev = _agePrev, Cures = _anyCure,
+                        }
+                        .Schedule(_active.Length, 128);
+                }
 
-                new LiquidSnapshotJob
-                    {
-                        Columns = _active.AsArray(), Count = _count, Mud = _mud, Type = _type, MudPrev = _mudPrev, TypePrev = _typePrev, Age = _age,
-                        AgePrev = _agePrev, Cures = _anyCure,
-                    }
-                    .Schedule(_active.Length, 128).Complete();
-                new LiquidApplyJob
+                applied = new LiquidApplyJob
                 {
                     Columns = _active.AsArray(), Count = _count, Floor = _floor, Ceil = _ceil, Flux = _flux, Target = _target,
                     MudPrev = _mudPrev, TypePrev = _typePrev, Depth = _depth, Mud = _mud, Type = _type, Vel = _vel, Age = _age,
                     AgePrev = _agePrev, Cures = _anyCure,
                     Activity = _activity, Speed = _speed, SizeX = _sx, SizeZ = _sz, Dt = sub, VoxelSize = _vs,
-                }.Schedule(_active.Length, 32).Complete();
+                }.Schedule(_active.Length, 32, snapshot);
             }
 
             // Tiles: what changed (meshes, saves), what went quiet (sleep).
@@ -692,7 +713,7 @@ namespace Rill
                 TileActive = _tileActiveFlags, Count = _count, Floor = _floor, Ceil = _ceil, Depth = _depth, Activity = _activity,
                 Speed = _speed, TileChange = _tileChange, TileSpeed = _tileSpeed, TileMoved = _tileMoved, TileLo = _tileLo,
                 TileHi = _tileHi, SizeX = _sx, SizeZ = _sz, TilesX = _tilesX,
-            }.Schedule(_tileActive.Length, 4).Complete();
+            }.Schedule(_tileActive.Length, 4, applied).Complete();
             for (var t = 0; t < _tileActive.Length; t++) moved += _tileMoved[t];
             LastMoved = moved * _vs * _vs;
             _ground.LiquidChanged(_active.AsArray(), Spans);

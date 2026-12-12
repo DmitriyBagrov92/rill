@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.0
+
+- **The sun dries the water** (`LiquidField.EvaporationMetersPerMinute`): open water of a type that evaporates loses
+  depth at the host's rate — puddles dry, ponds sink, not only thin films — and soaked ground under the sky dries at half
+  of it (`LiquidTuning.GroundEvaporationShare`). Never while it rains, never under a roof. 0 by default: everything as
+  before, to the bit.
+- `LiquidField.Moist`: the water soaked into the ground under each column, read-only.
+- **Falls look like water.** Every second ribbon of a curtain was wound back to front: the shader turned its normal
+  away and the curtain was drawn in alternate mirror-bright bands — a corrugated texture that flickered as the water
+  moved. Each ribbon now faces the way its water is thrown. And its streaks are carried by the time the water left the
+  lip, not by the clock times a speed that grew down the fall, which sheared them into ever finer bands across it the
+  longer a game ran: they run down the curtain and stretch as it falls. A translucent sheet, glassy at the lip, whiter
+  toward its foot — no cut-out strands.
+- **A faster tick**: the flux job takes the snapshot the apply job mixes from (a pass of its own was a tenth of a tick),
+  and a tick's jobs wait for each other on the worker threads — three waits a tick instead of seven. Against 0.2.1 in
+  one run: ×0.94 in a cloudburst, ×0.93 dry (the same water to the bit), ×0.88 under a high sun.
+- 73 tests.
+
 ## 0.2.1
 
 - **Its own test pyramid, run on every push** (`.github/workflows/test.yml`, a self-hosted Mac, `.github/run-tests.sh`;
