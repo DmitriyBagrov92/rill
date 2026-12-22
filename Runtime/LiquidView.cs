@@ -20,6 +20,10 @@ namespace Rill
     {
         [Tooltip("The water's material (shader Rill/Water). None: one is made, with generated wave normals.")]
         public Material Material;
+        [Tooltip("Steps the mesh of a wave takes between two columns, on a curve through their heights (1: flat facets).")]
+        [Range(1, 4)] public int Smooth = 4;
+        [Tooltip("How far from the main camera (m) waves are drawn curved. 0: everywhere.")]
+        [Min(0f)] public float SmoothWithin = 40f;
         [Tooltip("Columns a side of one mesh chunk.")]
         public int ChunkSize = 16;
         [Tooltip("Step the liquid every frame. Off: the host steps the field itself.")]
@@ -145,9 +149,13 @@ namespace Rill
             var counts = new NativeArray<int>(n, Allocator.TempJob);
             var bounds = new NativeArray<float3x2>(n, Allocator.TempJob);
             for (var i = 0; i < n; i++) origins[i] = new int3(_batch[i].x, _batch[i].y, _batch[i].z) * size;
+            _field.TraceFaces();
+            var camera = Camera.main;
+            float3 eye = camera != null ? transform.InverseTransformPoint(camera.transform.position) : Vector3.zero;
             var data = Mesh.AllocateWritableMeshData(n);
             new LiquidSheetJob
             {
+                Faces = _field.Faces, Smooth = Smooth, Eye = eye, SmoothWithin = SmoothWithin,
                 Count = _field.Count, Type = _field.Type, Floor = _field.Floor, Ceil = _field.Ceil, Depth = _field.Depth,
                 Mud = _field.Mud, Vel = _field.Velocity, Flux = _field.Flux, Target = _field.Target,
                 ChunkOrigins = origins, SizeX = _field.SizeX, SizeZ = _field.SizeZ, ChunkSize = size,

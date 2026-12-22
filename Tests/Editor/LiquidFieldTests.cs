@@ -466,6 +466,7 @@ namespace Rill.Tests
             var data = Mesh.AllocateWritableMeshData(list.Count);
             new LiquidSheetJob
             {
+                Faces = f.Faces,
                 Count = f.Count, Type = f.Type, Floor = f.Floor, Ceil = f.Ceil, Depth = f.Depth, Mud = f.Mud, Vel = f.Velocity,
                 Flux = f.Flux, Target = f.Target, ChunkOrigins = origins, SizeX = f.SizeX, SizeZ = f.SizeZ, ChunkSize = chunk,
                 VoxelSize = f.Cell, Water = f.WaterType, Rain = f.RainType, Output = data, IndexCounts = counts, Bounds = bounds,
@@ -552,6 +553,7 @@ namespace Rill.Tests
             var data = Mesh.AllocateWritableMeshData(list.Count);
             new LiquidSheetJob
             {
+                Faces = f.Faces,
                 Count = f.Count, Type = f.Type, Floor = f.Floor, Ceil = f.Ceil, Depth = f.Depth, Mud = f.Mud, Vel = f.Velocity,
                 Flux = f.Flux, Target = f.Target, ChunkOrigins = origins, SizeX = f.SizeX, SizeZ = f.SizeZ, ChunkSize = chunk,
                 VoxelSize = f.Cell, Water = f.WaterType, Rain = f.RainType, Output = data, IndexCounts = counts, Bounds = bounds,

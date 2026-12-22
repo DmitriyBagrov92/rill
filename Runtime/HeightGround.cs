@@ -11,7 +11,7 @@ namespace Rill
     /// landscape, a Unity terrain, a height map. Change a height with <see cref="SetHeight"/> and tell the field
     /// (<see cref="LiquidField.MarkColumnsDirty"/>): ground raised under a pool lifts its water.
     /// </summary>
-    public sealed class HeightGround : ILiquidGround, IDisposable
+    public sealed class HeightGround : ILiquidGround, ILiquidFace, IDisposable
     {
         private NativeArray<float> _height;
         private NativeArray<byte> _kind;
@@ -45,8 +45,13 @@ namespace Rill
         }
 
         /// <summary>A field of liquid over this ground: columns <paramref name="cell"/> metres a side.</summary>
-        public LiquidField Field(float cell, float[] flowRates = null, byte waterType = 1, byte rainType = 0) =>
-            new LiquidField(this, SizeX, SizeZ, cell, Highest() + 100f, flowRates, waterType, rainType);
+        public LiquidField Field(float cell, float[] flowRates = null, byte waterType = 1, byte rainType = 0)
+        {
+            _cell = cell;
+            return new LiquidField(this, SizeX, SizeZ, cell, Highest() + 100f, flowRates, waterType, rainType);
+        }
+
+        private float _cell = 0.5f;
 
         public float Height(int x, int z) => _height[z * SizeX + x];
 
@@ -75,6 +80,14 @@ namespace Rill
 
         public void LiquidChanged(NativeArray<int> columns, LiquidSpans spans)
         {
+        }
+
+        /// <summary>The ground runs straight from one column's height to the next one's.</summary>
+        public void Trace(NativeArray<LiquidLip> lips, NativeArray<float> reach)
+        {
+            for (var i = 0; i < lips.Length; i++)
+            for (var k = 0; k < LiquidFace.Samples; k++)
+                reach[i * LiquidFace.Samples + k] = k / (LiquidFace.Samples - 1f) * _cell;
         }
 
         public void Dispose()

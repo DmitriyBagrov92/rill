@@ -13,9 +13,11 @@ where each column's open space is.
 - **The ground can change.** Dig a ditch and the pond drains through it; pour a heap in and the water is lifted. No water
   is lost or invented.
 - **Rain and soil.** Rain falls on what the sky sees; rock sheds it, soil drinks some, turf nearly all.
+- **Blasts and splashes.** A charge throws the pond into the air and drives a wave out of it; a body falling in raises a
+  crown. What flies is the liquid itself, in lumps, and all of it comes back down.
 - **Several liquids** that do not mix (water and oil, say), each with its own flow rate and optics; rainwater muddies groundwater.
-- **Drawn as one sheet.** No cracks or seams between cells or chunks, puddle edges that are curves, falling water where it
-  goes over a ledge, foam where it lands and where it runs fast.
+- **Drawn as one sheet.** No cracks or seams between cells or chunks, puddle edges and waves that are curves; falls that
+  run down the rock, foam where they land and where water runs fast.
 - **Still water costs nothing.** Tiles of the grid sleep when their water rests.
 
 MIT licence. Unity 6 (6000.0+), Burst, Collections, Mathematics. The simulation is render-pipeline-agnostic; the water
@@ -24,7 +26,9 @@ shader is for URP.
 | | |
 |---|---|
 | ![A stream down a valley, two waterfalls, a pond](Documentation~/images/valley.png) | The demo valley: a spring at its head, the stream finds its own way down, goes over a ledge in two falls and fills the hollow below. |
-| ![The falls from closer](Documentation~/images/falls.png) | Where the stream goes over the ledge the sheet ends on the lip and the water is drawn falling: a translucent curtain with white streaks running down it, faster as it falls; it churns white where it lands and runs on. |
+| ![The falls from closer](Documentation~/images/falls.png) | Where the stream goes over the ledge it runs down the face of it: clear at the lip, in strands that merge, tear and whiten as they fall. A trickle clings to the rock, a full stream leaps off it. It churns white where it lands and runs on. |
+| ![A blast in the pond](Documentation~/images/blast.png) | A blast in the pond (`LiquidField.Blast`), half a second later: part of the water is in the air, the rest is driven outward and closes over the hole. The lumps that fly are the pond's own water; the sample's `Spray` draws them as torn sheets and drops. |
+| ![Waves on the pond](Documentation~/images/waves.png) | The waves a blast leaves behind, close to: each half-metre cell is drawn on a curve through its neighbours' heights (`Smooth`), so crests are round. |
 | ![After a shower](Documentation~/images/shower.png) | After a shower with no spring at all: the run-off has gathered into the stream, puddles stand in the hollows of the upper ground, the pond is full and overflows down the valley. |
 | ![The same valley after four minutes of sun](Documentation~/images/sun.png) | The same valley four minutes of sun after that shower (`EvaporationMetersPerMinute` 0.03): the puddles of the upper ground have dried up and the pond has sunk. Without the sun they would stand as long as the field runs. |
 | ![Glue on the valley's bank](Documentation~/images/glue.png) | A second liquid with traits of its own (`LiquidTraits`): a grey glue poured on the bank. A film of it clings to the slope and only the excess runs; it takes no rain, does not soak in; ten seconds after it was poured it sets and leaves the water (`LiquidField.Cured`). |
@@ -48,7 +52,7 @@ Package Manager → Rill → Samples → **Valley** → Import. Put `ValleyDemo`
 directional light and a camera looking at it (the valley is 48 × 48 m, from the object's position towards +x and +z)
 and press Play. A spring at the head of the valley feeds a stream; sliders in the corner set the spring and the rain.
 Try: turn the spring off and watch the stream thin, the falls stop and the pond come to rest (the counter of awake tiles
-goes to zero); then rain on it. Pour glue on the bank: a grey film clings to the slope, only its excess runs down, the
+goes to zero); then rain on it. Blast the pond, or throw a stone into it. Pour glue on the bank: a grey film clings to the slope, only its excess runs down, the
 rain does not touch it — and ten seconds after it was poured it sets and leaves the water (a game would make it solid).
 
 ## Use
@@ -122,8 +126,42 @@ the water is mirrored into the voxels' cells for saves.
 ### Drawing it yourself
 
 `LiquidView` is small: it listens to `LiquidField.SurfaceChanged`, re-meshes the chunks that show the changed tiles
-with `LiquidSheetJob` (any chunk size; chunks share their border vertices), and calls `LiquidMaps.Update` once a
-frame. A host with its own chunks and frame order uses those two directly.
+with `LiquidSheetJob` (any chunk size; chunks share their border vertices; `field.TraceFaces()` first, and
+`Faces = field.Faces`), and calls `LiquidMaps.Update` once a frame. `Smooth` is how many steps a cell of a wave is drawn
+in (1 to 4), `Eye` and `SmoothWithin` keep that near the camera. A host with its own chunks and frame order uses those two directly.
+
+### Blasts and splashes
+
+```csharp
+// A charge going off in or beside water: up to 9 m/s upward within 2.5 m, the water out to twice as far driven away.
+float thrown = field.Blast(at, radius: 2.5f, speed: 9f);            // m³ now in the air
+// A body falling in: what it throws up, how fast it shoves the water aside, and the way it was going.
+field.Splash(at, radius: 0.8f, speed: 4f, thrown: 0.15f, push: 1.5f, lean: velocity * 0.2f);
+
+// Draw it: where lumps were thrown and where they landed since the last call (metres, grid-local).
+foreach (var e in field.Thrown) Emit(e.Position, e.Velocity, e.Volume);
+foreach (var e in field.Landed) Crown(e.Position, e.Velocity);
+field.ClearDropEvents();
+```
+
+What it does, in order: the water over the charge goes up in lumps that fly their own arcs; the water round it is pushed
+outward and leaves a hole; the hole closes, a wave runs out and comes back from the banks; the lumps rain down, each
+putting its volume back where it lands. The package moves the water and tells you where the lumps are; drops, bubbles and
+sound are yours (`Samples~/Valley/Spray.cs` is a small start). What is in the air is not in `TotalVolume()` but in
+`AirborneVolume`: call `LandDrops()` before you save. A sluggish liquid (a low flow rate) heaves instead of splashing.
+
+### Falls on your own ground: `ILiquidFace`
+
+`HeightGround` tells the field where its rock is. For your own ground implement one method and set `field.Face`:
+
+```csharp
+// For each lip: how far the ground reaches out from From along Dir (m), at LiquidFace.Samples heights from Top down to Bottom.
+public void Trace(NativeArray<LiquidLip> lips, NativeArray<float> reach) { … }
+```
+
+It is asked only about ledges that water goes over, once each until the ground there changes. A trickle is then drawn
+on the face, and a stream leaps off it the farther the more it carries. Without it falls are drawn from the columns'
+heights alone.
 
 ### Liquids of their own kind: `LiquidTraits`
 
@@ -181,20 +219,22 @@ falls asleep and costs nothing; flow over its border, an edit, rain or a pour wa
 
 **Edits.** When the ground of a column changes, its liquid is set aside, the ground says where the column's gaps
 are now, and the liquid is carried into the new spans — each takes what stood within its own height, the displaced
-rest rises. Ground poured into a pool raises its level; a ditch through a rim drains it.
+rest rises. Ground poured into a pool raises its level; a ditch through a rim drains it. Flow and speed are carried over
+too wherever the gap to the neighbour is still there, so water runs on over ground that is being dug or is settling.
 
 **The surface.** Water open to the sky is one closed sheet on the dual grid: the vertex of a column is a function
 of that column alone (its own surface where wet, the continued surface of its neighbours where dry — diving under
 the bank), so every quad and every chunk meeting there uses the same vertex: no cracks, no overlaps. Where the
-surface drops by more than 0.6 m between neighbours the sheet ends on the lip and a curtain of falling water is drawn
-from the flow going over it. Water under a roof keeps simpler per-body quads.
+surface drops by more than 0.6 m between neighbours the sheet ends on the lip and falling water is drawn from the flow
+going over it, down the face of the ledge. Where the sheet bends, a cell is cut into up to 4 × 4 on Catmull–Rom curves; the
+points on an edge depend on that edge alone, so fine and coarse cells meet without a crack. Water under a roof keeps simpler per-body quads.
 
 **Shading.** The shader does not shade open water from vertices: per-column maps (coverage, surface height, flow,
 slope, depth, white water, which liquid) are read through cubic filters, so outlines are curves and no cell, triangle
 or chunk shows. Refraction and Beer–Lambert absorption by the real thickness of water along the view ray, Fresnel
 reflection, a sun glint, detail waves carried along the flow, raindrop rings, foam where water lands, runs fast or
-riffles over a shallow bed. A fall's curtain is a translucent sheet, glassy at the lip and whiter toward its foot, with
-streaks carried by the time the water left the lip — so they run down it and stretch as it speeds up.
+riffles over a shallow bed. A fall is strands of two sizes over wetted rock, clear at the lip and whiter toward its foot,
+carried by the time the water left the lip — so they run down it and stretch as it speeds up.
 
 ## What it costs
 
@@ -202,22 +242,29 @@ In the game it was written for (an Apple-silicon laptop, Burst): one tick of a 1
 100 tiles awake in a cloudburst takes about 0.75 ms (measured in the Editor with Burst safety checks off); the usual
 case — a few streams and ponds — a fraction of that; still water nothing. Ticks are 60 a second, two substeps each.
 
-0.3.0 against 0.2.1, both in one run on the same 128 × 128 landscape (hills, two pits, three soils; ten seconds of a
+0.4.0 against 0.3.0, both in one run on the same 128 × 128 landscape (hills, two pits, three soils; ten seconds of a
 cloudburst, then twenty dry), medians of nine rounds:
 
-| ms a tick | 0.2.1 | 0.3.0 | |
+| ms a tick | 0.3.0 | 0.4.0 | |
 |---|---|---|---|
-| cloudburst | 0.311 | 0.293 | ×0.94 |
-| dry, no sun | 0.226 | 0.209 | ×0.93, the same water to the bit |
-| dry, a high sun | 0.226 | 0.199 | ×0.88 |
+| cloudburst | 0.312 | 0.288 | ×0.92, the same water to the bit |
+| dry | 0.287 | 0.255 | ×0.89, the same water to the bit |
+| cloudburst, ground edited ten times a second | 0.330 | 0.304 | ×0.92 |
+| dry, ground edited ten times a second | 0.300 | 0.271 | ×0.90 |
 
-(The flux job takes the snapshot the apply job mixes from, and a tick's jobs wait for each other on the workers: three
-waits a tick instead of seven.)
+The mesh is re-made only where water moves. All 64 chunks of a 128 × 128 pond at once:
+
+| ms | 0.3.0 | 0.4.0, `Smooth` 1 | 0.4.0, `Smooth` 4 |
+|---|---|---|---|
+| level water | 0.33 | 0.36 | 0.48 |
+| waves everywhere | 0.33 | 0.35 | 1.55 |
+
+Round waves are what costs more: use `Smooth` 2, or a shorter `SmoothWithin`, on weak devices.
 
 ## Limits
 
-- It is shallow water in layers: a height of water per gap. No breaking waves, splashes or spray of its own (the fall's
-  curtain and the foam are drawn; add particles where `LiquidField.Falls` says water lands).
+- It is shallow water in layers: a height of water per gap. Crests do not curl over; what leaves the surface is lumps
+  (512 at once), and drawing them is the host's (`Thrown`, `Landed`; `Falls` says where falls land).
 - At most six gaps one above another in a column; a fixed grid, made once.
 - The tuning (`LiquidTuning`) is constants: change them in the source.
 - Evaporation is one rate for the whole field (the sun is the host's): no shade of its own but a roof over the water.
@@ -239,6 +286,12 @@ nothing does while it rains, and the sun dries soaked ground.
 not soak into three soils or take rain, an oil made to dry dries and water made not to does not, a liquid sets on time
 and to the volume (also while the ground under it is rebuilt), a fresh pour makes it younger, pumped out it does not set,
 water runs round it, each type is drawn in the map channel it was given, and without traits nothing changes to the bit.
+`Tests/Editor/LiquidMotionTests.cs` measures water that moves: a stream, a pond's wave and a flood keep their energy while
+the ground under them is rebuilt; a gap that closes stops its flow; a blast (in the middle, at the bank, on the ground
+beside) drives the water outward and all of it comes back; a sluggish liquid heaves; a save in mid-splash loses nothing
+(three moments); a trickle lies on a sheer face, a sloping one and one with a ledge, and a stream leaps the farther the
+more it carries; waves (along the grid, aslant, a hump on a corner of four chunks) are drawn without facets or cracks; still
+water keeps its coarse mesh.
 
 ## Working on it
 

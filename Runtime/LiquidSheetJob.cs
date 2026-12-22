@@ -51,10 +51,20 @@ namespace Rill
         /// <summary>Outflow of each span through +x, −x, +z, −z (m³/s) and the spans it goes to: where water pours over a ledge.</summary>
         [ReadOnly] public NativeArray<float4> Flux;
         [ReadOnly] public NativeArray<int4> Target;
+        /// <summary>The ground's faces falls run down (<see cref="LiquidField.Faces"/>).</summary>
+        [ReadOnly] public NativeParallelHashMap<int, LiquidFace> Faces;
         [ReadOnly] public NativeArray<int3> ChunkOrigins;
         public int SizeX, SizeZ, ChunkSize;
         public float VoxelSize;
         public byte Water, Rain;
+        /// <summary>
+        /// Wavy water is drawn through this many steps between two columns, on a curve through their heights (0 or 1: straight
+        /// from column to column). Still water keeps its one quad per block.
+        /// </summary>
+        public int Smooth;
+        /// <summary>Where it is looked at from (grid-local), and how far (m) from there waves are drawn curved; 0: everywhere.</summary>
+        public float3 Eye;
+        public float SmoothWithin;
         public Mesh.MeshDataArray Output;
         [NativeDisableParallelForRestriction] public NativeArray<int> IndexCounts;
         [NativeDisableParallelForRestriction] public NativeArray<float3x2> Bounds;
@@ -238,6 +248,8 @@ namespace Rill
         private void SkySheets(int3 o, float lo, float hi, int x1, int z1, ref NativeList<LiquidVertex> verts, ref NativeList<int> tris)
         {
             var w = ChunkSize + 1;
+            var steps = math.clamp(Smooth, 1, 4);
+            var wavy = new NativeArray<byte>((ChunkSize + 2) * (ChunkSize + 2), Allocator.Temp); // per block, one past each side: 1 no, 2 yes
             var index = new NativeArray<int>(w * w, Allocator.Temp); // per column of the chunk (and its far edge): vertex + 1, −1 = none
             var has = new bool4();
             var wet = new bool4();
@@ -287,6 +299,11 @@ namespace Rill
                     if (count == 0) continue;
                     level /= count;
                     if (level < lo || level >= hi) continue; // the chunk this height belongs to draws it
+                    if (steps > 1 && Wavy(o, x, z, wavy))
+                    {
+                        SmoothBlock(o, x, z, steps, ref verts, ref tris);
+                        continue;
+                    }
 
                     // The block's corners that carry this sheet. A corner across a ledge on higher ground stays too (the
                     // terrain hides the sheet there; it keeps its level, opaque). A corner on lower ground is over the
@@ -338,12 +355,27 @@ namespace Rill
                     // The sheet's outline in this block, going round 0 → 2 → 3 → 1 (facing up): its corners, and on every
                     // edge that runs out over a brink the point half-way — a copy of the corner it comes from, so the
                     // neighbouring block and chunk put the same point there.
-                    var outline = new FixedList64Bytes<int>();
+                    var outline = new FixedList128Bytes<int>();
                     var around = new int4(0, 2, 3, 1);
                     for (var i = 0; i < 4; i++)
                     {
                         int k = around[i], next = around[(i + 1) & 3];
                         if (present[k]) outline.Add(vi[k]);
+                        if (present[k] && present[next])
+                        {
+                            // The block across this edge is a wavy one: its points along the edge are this sheet's too.
+                            if (steps > 1 && wet[k] && wet[next] && Wavy(o, x + (i == 0 ? -1 : i == 2 ? 1 : 0), z + (i == 1 ? 1 : i == 3 ? -1 : 0), wavy))
+                            {
+                                for (var j = 1; j < steps; j++)
+                                {
+                                    outline.Add(verts.Length);
+                                    verts.Add(EdgePoint(o, x, z, k, next, j / (float)steps));
+                                }
+                            }
+
+                            continue;
+                        }
+
                         if (present[k] == present[next]) continue;
                         var from = present[k] ? k : next;
                         var brink = verts[vi[from]];
@@ -359,7 +391,7 @@ namespace Rill
                         {
                             int dxo = (over & 1) - (from & 1), dzo = (over >> 1) - (from >> 1);
                             var dir = dxo > 0 ? 0 : dxo < 0 ? 1 : dzo > 0 ? 2 : 3;
-                            reach = Reach(Target[sf][dir] == so ? Flux[sf][dir] : 0f);
+                            reach = LipAt(sf, dir, Target[sf][dir] == so ? Flux[sf][dir] : 0f) / (0.5f * VoxelSize);
                         }
 
                         var step = new float3((next & 1) - (k & 1), 0f, (next >> 1) - (k >> 1)) * (present[k] ? 0.5f : -0.5f) * VoxelSize;
@@ -411,18 +443,15 @@ namespace Rill
             // The block's four edges as corner pairs, in perimeter order.
             var ea = new int4(0, 1, 3, 2);
             var eb = new int4(1, 3, 2, 0);
-            float topSum = 0f, bottomSum = 0f, throwSum = 0f, mudSum = 0f, type = 0f, strengthSum = 0f;
-            var outSum = float2.zero;
+            float mudSum = 0f, type = 0f, topSum = 0f;
             var falls = 0;
             var lips = 0; // edges where a wet column stands above a ledge, pouring or not
-            var edgeStrength = float4.zero;
-            var edgeTop = float4.zero;
-            var edgeBottom = float4.zero;
-            var edgeThrow = float4.zero;
-            var edgeOut = new float4x2();
-            var edgeAt = new float4x2(); // where the sheet above ends on this edge (columns): the curtain starts there
-            var atSum = float2.zero;
             var isLip = new bool4();
+            var strength = float4.zero;
+            var outward = new float4x2();
+            // (Most blocks of a sheet have no ledge: nothing is set up for them.)
+            if (grp[0] == grp[1] && grp[0] == grp[2] && grp[0] == grp[3]) return;
+            var paths = new NativeArray<float4>(5 * (Rows + 1), Allocator.Temp); // xz (columns), height, seconds since the lip; [4] = the middle
             for (var e = 0; e < 4; e++)
             {
                 int a = ea[e], b = eb[e];
@@ -434,36 +463,23 @@ namespace Rill
                 int ux = x + (u & 1), uz = z + (u >> 1), lx = x + (l & 1), lz = z + (l >> 1);
                 if (!SkySpan(Col(ux, uz), out var su) || !SkySpan(Col(lx, lz), out var sl)) continue;
                 // From where the sheet ends on the brink down to the water or ground below.
-                var brink = eta[u];
-                var drop = brink - eta[l];
-                if (drop < 0.1f) continue; // the lower water stands up to the brink: nothing falls
+                if (eta[u] - eta[l] < 0.1f) continue; // the lower water stands up to the brink: nothing falls
                 var dir = lx > ux ? 0 : lx < ux ? 1 : lz > uz ? 2 : 3;
                 var q = Target[su][dir] == sl ? Flux[su][dir] : 0f;
+                var known = Faces.TryGetValue(su / MS * 4 + dir, out var face);
+                var least = known ? LiquidTuning.MinTrickle : MinFall;
                 lips++;
                 isLip[e] = true;
-                // The same point the sheet's outline has on this edge (SkySheets): as far toward the lower column as the
-                // flow over the brink carries it.
-                var at = new float2(ux, uz) + new float2(lx - ux, lz - uz) * (0.5f * Reach(q));
-                edgeAt[0][e] = at.x;
-                edgeAt[1][e] = at.y;
-                atSum += at;
-                edgeTop[e] = brink;
-                edgeBottom[e] = eta[l];
-                var outward = math.normalize(new float2(lx - ux, lz - uz));
-                edgeOut[0][e] = outward.x;
-                edgeOut[1][e] = outward.y;
-                topSum += brink;
-                bottomSum += eta[l];
-                outSum += outward;
-                // A brink with nothing (or a trickle) going over it draws nothing itself, but the curtain of the stretch
-                // next to it thins out to nothing here — a curtain never ends in a straight side.
-                if (q < MinFall) continue;
-                edgeStrength[e] = math.saturate((q - MinFall) / (FullFall - MinFall));
-                strengthSum += edgeStrength[e];
-                // Speed over the lip → how far out the water lands after falling the drop.
+                var o2 = new float2(lx - ux, lz - uz);
+                outward[0][e] = o2.x;
+                outward[1][e] = o2.y;
+                topSum += eta[u];
                 var speed = math.min(q / (VoxelSize * math.max(Depth[su], 0.005f)), 3f);
-                edgeThrow[e] = math.min(speed * math.sqrt(2f * drop / LiquidMath.G), 0.9f);
-                throwSum += edgeThrow[e];
+                Fall(paths.GetSubArray(e * (Rows + 1), Rows + 1), new float2(ux, uz), o2, LipAt(su, dir, q), eta[u], eta[l], speed, q / VoxelSize, known, face);
+                // A brink with nothing going over it draws nothing itself, but the curtain of the stretch next to it thins
+                // out to nothing here — a curtain never ends in a straight side.
+                if (q < least) continue;
+                strength[e] = math.saturate((q - least) / (FullFall - least)) * 0.97f + 0.03f;
                 mudSum += Mud[su];
                 type = TypeIndex(Type[su]);
                 falls++;
@@ -472,38 +488,40 @@ namespace Rill
             if (falls == 0) return;
             var top = topSum / lips;
             if (top < lo || top >= hi) return;
-            var bottom = bottomSum / lips;
             var mud = mudSum / falls;
-            var centreOut = math.lengthsq(outSum) > 1e-6f ? math.normalize(outSum) : float2.zero;
-            // Between its brinks the sheet's edge runs straight through the block: the curtain's middle lies on that line
-            // (through the block's centre it stood up to 18 cm off a sheet that ends on a slant).
-            var centre = atSum / lips;
-            var centreStrength = strengthSum / lips;
-            var centreThrow = throwSum / lips;
+            // The middle of the block's brink falls as its sides do.
+            var outSum = float2.zero;
+            var centreStrength = 0f;
             for (var e = 0; e < 4; e++)
             {
                 if (!isLip[e]) continue;
-                int a = ea[e], b = eb[e];
+                for (var r = 0; r <= Rows; r++) paths[4 * (Rows + 1) + r] += paths[e * (Rows + 1) + r] / lips;
+                outSum += new float2(outward[0][e], outward[1][e]);
+                centreStrength += strength[e] / lips;
+            }
+
+            var centreOut = math.lengthsq(outSum) > 1e-6f ? math.normalize(outSum) : float2.zero;
+            for (var e = 0; e < 4; e++)
+            {
+                if (!isLip[e]) continue;
                 // From where the sheet ends on this edge to the middle of the block's brink.
-                var edge = new float2(edgeAt[0][e], edgeAt[1][e]);
-                var edgeOutward = new float2(edgeOut[0][e], edgeOut[1][e]);
-                const int rows = 4;
+                var edgeOutward = new float2(outward[0][e], outward[1][e]);
+                var side = paths.GetSubArray(e * (Rows + 1), Rows + 1);
+                var middle = paths.GetSubArray(4 * (Rows + 1), Rows + 1);
                 var first = verts.Length;
-                for (var r = 0; r <= rows; r++)
+                for (var r = 0; r <= Rows; r++)
                 {
-                    // A falling body: out linearly with time, down with its square.
-                    var t = r / (float)rows;
-                    verts.Add(Falling(o, edge + edgeOutward * (edgeThrow[e] / VoxelSize * t), math.lerp(edgeTop[e], edgeBottom[e], t * t), edgeOutward, mud, type, t, edgeStrength[e]));
-                    verts.Add(Falling(o, centre + centreOut * (centreThrow / VoxelSize * t), math.lerp(top, bottom, t * t), centreOut, mud, type, t, centreStrength));
+                    verts.Add(Falling(o, side, r, edgeOutward, mud, type, strength[e]));
+                    verts.Add(Falling(o, middle, r, centreOut, mud, type, centreStrength));
                 }
 
                 // Every ribbon faces the way the water is thrown. Its strip runs from the edge to the centre or the other
                 // way, depending on the side of the block: wound alike, every second ribbon showed its back to the eye,
                 // the shader turned its normal away, and the curtain was drawn in alternate mirror-bright bands — a
                 // corrugated texture that flickered as the water moved (0.3.0).
-                var along = centre - edge;
+                var along = middle[0].xy - side[0].xy;
                 var faces = along.y * edgeOutward.x - along.x * edgeOutward.y >= 0f;
-                for (var r = 0; r < rows; r++)
+                for (var r = 0; r < Rows; r++)
                 {
                     var i = first + r * 2;
                     if (faces)
@@ -518,6 +536,189 @@ namespace Rill
                     }
                 }
             }
+
+            paths.Dispose();
+        }
+
+        /// <summary>Rows of a curtain, lip to foot.</summary>
+        private const int Rows = 12;
+
+        /// <summary>
+        /// How far (m) from its column's centre the sheet runs toward a brink: to where the ground bends away under it, where
+        /// the ground's face is known; else as far as the flow over the brink carries it.
+        /// </summary>
+        private float LipAt(int upper, int dir, float q) =>
+            Faces.TryGetValue(upper / MS * 4 + dir, out var face)
+                ? math.clamp(face.At(Floor[upper] - 0.05f), 0f, VoxelSize)
+                : 0.5f * VoxelSize * Reach(q);
+
+        /// <summary>
+        /// The way water takes over a brink: down the ground's face a film's width off it, or — the more of it there is —
+        /// thrown clear, until it meets the face again (a ledge sticking out turns it outward).
+        /// </summary>
+        private void Fall(NativeArray<float4> path, float2 from, float2 dir, float start, float top, float bottom, float speed, float flow, bool known, in LiquidFace face)
+        {
+            var cling = known ? 1f - math.smoothstep(LiquidTuning.ClingFlow, LiquidTuning.LeapFlow, flow) : 0f;
+            var film = 0.02f + math.min(flow * 0.4f, 0.04f);
+            float x = start, y = top, vy = 0.4f, t = 0f, vx = speed * (1f - cling);
+            path[0] = new float4(from + dir * (x / VoxelSize), top, 0f);
+            for (var r = 1; r <= Rows; r++)
+            {
+                var k = r / (float)Rows;
+                var y1 = math.lerp(top, bottom, k * k);
+                var dy = math.max(y - y1, 1e-4f);
+                var v1 = math.sqrt(vy * vy + 2f * LiquidMath.G * dy);
+                var dt = 2f * dy / (vy + v1);
+                var free = x + vx * dt;
+                if (known)
+                {
+                    var wall = math.min(face.At(y1), VoxelSize) + film;
+                    if (free <= wall)
+                    {
+                        // On the face. Where it juts out the water is turned outward, and leaves it with some of that.
+                        vx = math.clamp((wall - x) / dt * 0.3f, 0f, 1.2f) * (1f - cling * 0.7f);
+                        v1 *= 0.85f;
+                        free = wall;
+                    }
+                    else free = math.lerp(free, wall, cling * 0.8f);
+                }
+                else free = math.min(free, start + 0.9f);
+
+                x = free;
+                y = y1;
+                vy = v1;
+                t += dt;
+                path[r] = new float4(from + dir * (x / VoxelSize), y, t);
+            }
+        }
+
+        // -------------------------------------------------------------- waves
+
+        /// <summary>Bend of the surface between two columns (m, at the middle) from which it is drawn curved.</summary>
+        private const float WavyBend = 0.002f;
+
+        private bool WetSky(int x, int z, out int s)
+        {
+            s = -1;
+            return x >= 0 && z >= 0 && x < SizeX && z < SizeZ && SkySpan(Col(x, z), out s) && Depth[s] > LiquidField.WetDepth;
+        }
+
+        private bool Runs(int a, int b) => LiquidMath.OneSheet(Floor[a], Depth[a], Floor[b], Depth[b], LiquidTuning.JoinDrop);
+
+        /// <summary>Whether a block is open water whose surface bends (a function of the columns alone, so every chunk agrees).</summary>
+        private bool Wavy(int3 o, int x, int z, NativeArray<byte> known)
+        {
+            var at = (z - o.z + 1) * (ChunkSize + 2) + x - o.x + 1;
+            if (known[at] != 0) return known[at] == 2;
+            var yes = false;
+            var away = new float2((x + 0.5f) * VoxelSize - Eye.x, (z + 0.5f) * VoxelSize - Eye.z);
+            if ((SmoothWithin <= 0f || math.lengthsq(away) < SmoothWithin * SmoothWithin) && WetSky(x, z, out var a) && WetSky(x + 1, z, out var b) && WetSky(x, z + 1, out var c) && WetSky(x + 1, z + 1, out var d)
+                && Runs(a, b) && Runs(a, c) && Runs(b, d) && Runs(c, d))
+            {
+                float ha = Floor[a] + Depth[a], hb = Floor[b] + Depth[b], hc = Floor[c] + Depth[c], hd = Floor[d] + Depth[d];
+                yes = math.abs(ha + hd - hb - hc) > WavyBend * 4f || Bend(x, z, 1, 0) > WavyBend || Bend(x, z + 1, 1, 0) > WavyBend
+                      || Bend(x, z, 0, 1) > WavyBend || Bend(x + 1, z, 0, 1) > WavyBend;
+            }
+
+            known[at] = (byte)(yes ? 2 : 1);
+            return yes;
+        }
+
+        private float Bend(int x, int z, int dx, int dz)
+        {
+            var p = Line(x, z, dx, dz);
+            return math.abs(Curve(p, 0.5f) - (p.y + p.z) * 0.5f);
+        }
+
+        /// <summary>
+        /// The surface at four columns in a row, the edge from (x, z) to its next one in the middle. Where the sheet does not
+        /// run on past an end, the line goes on straight.
+        /// </summary>
+        private float4 Line(int x, int z, int dx, int dz)
+        {
+            WetSky(x, z, out var a);
+            WetSky(x + dx, z + dz, out var b);
+            float ha = Floor[a] + Depth[a], hb = Floor[b] + Depth[b];
+            var before = WetSky(x - dx, z - dz, out var p) && Runs(p, a) ? Floor[p] + Depth[p] : 2f * ha - hb;
+            var after = WetSky(x + 2 * dx, z + 2 * dz, out var n) && Runs(b, n) ? Floor[n] + Depth[n] : 2f * hb - ha;
+            return new float4(before, ha, hb, after);
+        }
+
+        /// <summary>The curve through four heights (Catmull–Rom), between the middle two.</summary>
+        private static float Curve(float4 p, float t) =>
+            p.y + 0.5f * t * (p.z - p.x + t * (2f * p.x - 5f * p.y + 4f * p.z - p.w + t * (3f * (p.y - p.z) + p.w - p.x)));
+
+        private LiquidVertex Column(int3 o, int x, int z)
+        {
+            SkyVertex(x, z, out var h, out var d, out var m, out var vel, out var t);
+            return Vertex(o, x, z, h, d, m, vel, t);
+        }
+
+        private static LiquidVertex Between(in LiquidVertex a, in LiquidVertex b, float t) => new LiquidVertex
+        {
+            Position = math.lerp(a.Position, b.Position, t), Normal = new float3(0, 1, 0),
+            Data = new float4(math.lerp(a.Data.xyz, b.Data.xyz, t), a.Data.w), Edge = math.lerp(a.Edge, b.Edge, t), Mud = math.lerp(a.Mud, b.Mud, t),
+        };
+
+        /// <summary>A point on the edge between two corners of a block: reckoned from the lower column up, whoever asks.</summary>
+        private LiquidVertex EdgePoint(int3 o, int x, int z, int from, int to, float t)
+        {
+            if (from > to)
+            {
+                (from, to) = (to, from);
+                t = 1f - t;
+            }
+
+            int ax = x + (from & 1), az = z + (from >> 1), bx = x + (to & 1), bz = z + (to >> 1);
+            return OnEdge(o, Column(o, ax, az), Column(o, bx, bz), Line(ax, az, bx - ax, bz - az), t);
+        }
+
+        private LiquidVertex OnEdge(int3 o, in LiquidVertex a, in LiquidVertex b, float4 line, float t)
+        {
+            var v = Between(a, b, t);
+            v.Position.y = Curve(line, t) - o.y * VoxelSize;
+            return v;
+        }
+
+        private void SmoothBlock(int3 o, int x, int z, int n, ref NativeList<LiquidVertex> verts, ref NativeList<int> tris)
+        {
+            LiquidVertex a = Column(o, x, z), b = Column(o, x + 1, z), c = Column(o, x, z + 1), d = Column(o, x + 1, z + 1);
+            // The rows over and under the block, for the curve across it.
+            var over = WetSky(x, z - 1, out var pa) && WetSky(x + 1, z - 1, out var pb) && Runs(pa, pb) && WetSky(x, z, out var sa) && Runs(pa, sa);
+            var past = WetSky(x, z + 2, out var na) && WetSky(x + 1, z + 2, out var nb) && Runs(na, nb) && WetSky(x, z + 1, out var sc) && Runs(na, sc);
+            float4 m1 = Line(x, z, 0, 1), m2 = Line(x + 1, z, 0, 1);
+            float4 l0 = over ? Line(x, z - 1, 1, 0) : default, l1 = Line(x, z, 1, 0), l2 = Line(x, z + 1, 1, 0), l3 = past ? Line(x, z + 2, 1, 0) : default;
+            var first = verts.Length;
+            for (var j = 0; j <= n; j++)
+            for (var i = 0; i <= n; i++)
+            {
+                float t = i / (float)n, u = j / (float)n;
+                if (j == 0 || j == n)
+                {
+                    if (i == 0 || i == n) verts.Add(j == 0 ? i == 0 ? a : b : i == 0 ? c : d);
+                    else verts.Add(j == 0 ? OnEdge(o, a, b, l1, t) : OnEdge(o, c, d, l2, t));
+                    continue;
+                }
+
+                if (i == 0 || i == n)
+                {
+                    verts.Add(i == 0 ? OnEdge(o, a, c, m1, u) : OnEdge(o, b, d, m2, u));
+                    continue;
+                }
+
+                var v = Between(Between(a, b, t), Between(c, d, t), u);
+                float h1 = Curve(l1, t), h2 = Curve(l2, t);
+                v.Position.y = Curve(new float4(over ? Curve(l0, t) : 2f * h1 - h2, h1, h2, past ? Curve(l3, t) : 2f * h2 - h1), u) - o.y * VoxelSize;
+                verts.Add(v);
+            }
+
+            for (var j = 0; j < n; j++)
+            for (var i = 0; i < n; i++)
+            {
+                var k = first + j * (n + 1) + i;
+                tris.Add(k); tris.Add(k + n + 1); tris.Add(k + 1);
+                tris.Add(k + 1); tris.Add(k + n + 1); tris.Add(k + n + 2);
+            }
         }
 
         /// <summary>
@@ -527,17 +728,25 @@ namespace Rill
         public static float Reach(float flow) => math.saturate((flow - 0.5f * MinFall) / MinFall);
 
         /// <summary>
-        /// A vertex of falling water at (px, pz) columns: edge.y = 2 marks it for the shader; data.xy = the way it is thrown,
-        /// data.z = how far down the fall it is (0 lip … 1 foot), edge.x = how much water falls here (0 a trickle … 1 a full sheet).
+        /// A vertex of falling water: edge.y = 2 + the seconds since it left the lip marks it for the shader; data.xy = the way
+        /// it is thrown, data.z = how far down the fall it is (0 lip … 1 foot), edge.x = how much water falls here (0 none … 1 a
+        /// full sheet).
         /// </summary>
-        private LiquidVertex Falling(int3 o, float2 p, float height, float2 outward, float mud, float type, float along, float strength) => new LiquidVertex
+        private LiquidVertex Falling(int3 o, NativeArray<float4> path, int row, float2 outward, float mud, float type, float strength)
         {
-            Position = new float3((p.x - o.x) * VoxelSize, height - o.y * VoxelSize, (p.y - o.z) * VoxelSize),
-            Normal = math.normalize(new float3(outward.x, 0.35f, outward.y)),
-            Data = new float4(outward.x, outward.y, along, type),
-            Edge = new float2(strength, 2f),
-            Mud = mud,
-        };
+            var p = path[row];
+            float4 a = path[math.max(row - 1, 0)], b = path[math.min(row + 1, Rows)];
+            var run = math.dot(b.xy - a.xy, outward) * VoxelSize;
+            var drop = math.max(a.z - b.z, 1e-3f);
+            return new LiquidVertex
+            {
+                Position = new float3((p.x - o.x) * VoxelSize, p.z - o.y * VoxelSize, (p.y - o.z) * VoxelSize),
+                Normal = math.normalizesafe(new float3(outward.x * drop, math.max(run, 0f), outward.y * drop), new float3(0f, 1f, 0f)),
+                Data = new float4(outward.x, outward.y, row / (float)Rows, type),
+                Edge = new float2(strength, 2f + p.w),
+                Mud = mud,
+            };
+        }
 
         private static void Join(ref int4 grp, bool4 has, float4 floor, float4 dep, int a, int b, float limit)
         {

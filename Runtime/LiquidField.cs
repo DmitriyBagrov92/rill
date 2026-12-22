@@ -30,7 +30,7 @@ namespace Rill
     /// (<see cref="ILiquidGround.LiquidChanged"/>) and may put liquid into the spans when the field is set up.
     /// All tuning numbers are in <see cref="LiquidTuning"/>. Heights are metres above the grid's own zero.
     /// </summary>
-    public sealed class LiquidField : IDisposable
+    public sealed partial class LiquidField : IDisposable
     {
         public const int MaxSpans = 6;
         /// <summary>Fixed simulation rate (Hz) and substeps per tick.</summary>
@@ -147,6 +147,7 @@ namespace Rill
             _age = new NativeArray<float>(spans, Allocator.Persistent);
             _agePrev = new NativeArray<float>(spans, Allocator.Persistent);
             _cured = new NativeList<LiquidCured>(64, Allocator.Persistent);
+            Face = ground as ILiquidFace;
             Init();
         }
 
@@ -638,6 +639,7 @@ namespace Rill
         {
             _tick++;
             RebuildDirtyColumns();
+            FlyDrops(dt);
 
             _surfaceDt += dt;
             if (_tick % LiquidTuning.SoakEvery == 0)
@@ -765,13 +767,17 @@ namespace Rill
                 }
             }
 
+            var ms = _rebuild.Length * MaxSpans;
+            var oldFlux = new NativeArray<float4>(ms, Allocator.TempJob, NativeArrayOptions.UninitializedMemory);
+            var oldTarget = new NativeArray<int4>(ms, Allocator.TempJob, NativeArrayOptions.UninitializedMemory);
+            var oldVel = new NativeArray<float2>(ms, Allocator.TempJob, NativeArrayOptions.UninitializedMemory);
             // The columns' liquid is set aside, the ground says where their gaps are now, and the liquid is put back
             // into the new spans (LiquidCarryJob).
             new LiquidStashJob
             {
                 Columns = _rebuild.AsArray(), Count = _count, Floor = _floor, Ceil = _ceil, Depth = _depth, Mud = _mud, Type = _type,
                 Flux = _flux, Target = _target, Vel = _vel, OldCount = _oldCount, OldFloor = _oldFloor, OldCeil = _oldCeil,
-                OldDepth = _oldDepth, OldMud = _oldMud, OldType = _oldType,
+                OldDepth = _oldDepth, OldMud = _oldMud, OldType = _oldType, OldFlux = oldFlux, OldTarget = oldTarget, OldVel = oldVel,
             }.Schedule(_rebuild.Length, 16).Complete();
             _ground.BuildSpans(_rebuild.AsArray(), Spans, false);
             new LiquidCarryJob
@@ -780,15 +786,22 @@ namespace Rill
                 OldCount = _oldCount, OldFloor = _oldFloor, OldCeil = _oldCeil, OldDepth = _oldDepth, OldMud = _oldMud, OldType = _oldType,
                 Water = _water, Rain = _rain,
             }.Schedule(_rebuild.Length, 16).Complete();
+            new LiquidMomentumJob
+            {
+                Columns = _rebuild.AsArray(), Count = _count, OldCount = _oldCount, Floor = _floor, Ceil = _ceil, Depth = _depth,
+                OldFloor = _oldFloor, OldCeil = _oldCeil, OldFlux = oldFlux, OldTarget = oldTarget, OldVel = oldVel, Flux = _flux,
+                Target = _target, Vel = _vel, SizeX = _sx, SizeZ = _sz,
+            }.Run();
+            oldFlux.Dispose();
+            oldTarget.Dispose();
+            oldVel.Dispose();
             foreach (var c in _rebuild) _dirtyGround.Add(c); // new spans start where the ground first put them
             FollowGround();
 
-            // Their neighbours' pipes point at span slots that may have moved: those reset too (cheap: they re-target).
             for (var i = 0; i < _rebuild.Length; i++)
             {
                 var c = _rebuild[i];
                 for (var k = 0; k < MaxSpans; k++) _age[c * MaxSpans + k] = _anyCure && k < _count[c] && _depth[c * MaxSpans + k] > 0f ? _rebuildAge[i] : 0f;
-                ResetNeighbourPipes(c);
                 WakeColumn(c);
                 MarkChanged(c, -1000f, 1000f);
             }
@@ -805,36 +818,12 @@ namespace Rill
             _refreshList.Clear();
             foreach (var c in _dirtyGround)
             {
+                ForgetFaces(c);
                 if (_count[c] != 0) _refreshList.Add(c);
             }
 
             _dirtyGround.Clear();
             if (_refreshList.Length > 0 && _ground.FollowGround(_refreshList.AsArray(), Spans)) SkyDirty = true;
-        }
-
-        private void ResetNeighbourPipes(int c)
-        {
-            var x = c % _sx;
-            var z = c / _sx;
-            for (var d = 0; d < 4; d++)
-            {
-                var nx = x + LiquidMath.Dx(d);
-                var nz = z + LiquidMath.Dz(d);
-                if (nx < 0 || nz < 0 || nx >= _sx || nz >= _sz) continue;
-                var nc = Column(nx, nz);
-                for (var k = 0; k < MaxSpans; k++)
-                {
-                    var s = nc * MaxSpans + k;
-                    var opp = d ^ 1;
-                    var t = _target[s];
-                    if (t[opp] < 0) continue;
-                    t[opp] = -1;
-                    _target[s] = t;
-                    var f = _flux[s];
-                    f[opp] = 0f;
-                    _flux[s] = f;
-                }
-            }
         }
 
         private int TileOf(int c)
@@ -989,6 +978,9 @@ namespace Rill
             (_ground as IDisposable)?.Dispose();
             _tileChange.Dispose(); _tileSpeed.Dispose(); _tileActiveFlags.Dispose(); _tileMoved.Dispose(); _tileLo.Dispose(); _tileHi.Dispose();
             _traits.Dispose(); _slots.Dispose(); _age.Dispose(); _agePrev.Dispose(); _cured.Dispose();
+            DisposeSplash();
+            if (_faces.IsCreated) _faces.Dispose();
+            if (_lips.IsCreated) _lips.Dispose();
             if (!_foam.IsCreated) return;
             _foam.Dispose(); _foamNext.Dispose(); _impact.Dispose(); _impactY.Dispose(); _falls.Dispose(); _anyFoam.Dispose();
         }

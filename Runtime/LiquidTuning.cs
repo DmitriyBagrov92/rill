@@ -120,6 +120,16 @@ namespace Rill
         /// (24 L/s per metre).
         /// </summary>
         public const float MinFall = 0.003f, FullFall = 0.012f;
+        /// <summary>
+        /// Where the ground's face is known (<see cref="ILiquidFace"/>) a flow under <see cref="MinFall"/> is drawn too, as
+        /// rivulets down the face: from this much (m³/s per column).
+        /// </summary>
+        public const float MinTrickle = 0.0004f;
+        /// <summary>
+        /// Flow over a ledge (m²/s: m³/s per metre of lip) up to which the water clings to the face, and from which it leaps
+        /// clear of it.
+        /// </summary>
+        public const float ClingFlow = 0.035f, LeapFlow = 0.14f;
         /// <summary>Water landing from a ledge churns the water it lands in: all white from this drop (m).</summary>
         public const float FullDrop = 1f;
         /// <summary>Seconds foam lives once nothing makes it any more (it rides the flow meanwhile).</summary>
@@ -154,6 +164,15 @@ namespace Rill
         /// was most of that job's time.
         /// </summary>
         public static float Pow43(float x)
+        {
+            var y = math.asfloat(math.asint(x) / 3 + 709921077);
+            y = (2f * y + x / (y * y)) * (1f / 3f);
+            y = (2f * y + x / (y * y)) * (1f / 3f);
+            return x * y;
+        }
+
+        /// <summary>The same, four at once.</summary>
+        public static float4 Pow43(float4 x)
         {
             var y = math.asfloat(math.asint(x) / 3 + 709921077);
             y = (2f * y + x / (y * y)) * (1f / 3f);

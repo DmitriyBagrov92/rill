@@ -5,7 +5,7 @@ namespace Rill.Samples
 {
     /// <summary>
     /// A valley with a spring at its head: the stream runs down it, goes over a ledge as a waterfall, fills the pond
-    /// below and overflows on. Put this on an empty object in a URP scene with a light and a camera, and press Play.
+    /// below and overflows on; blast the pond, throw a stone in. Put this on an empty object in a URP scene with a light and a camera, and press Play.
     /// (The URP asset needs its Opaque Texture and Depth Texture on: the water refracts what is under it.)
     /// </summary>
     public sealed class ValleyDemo : MonoBehaviour
@@ -94,7 +94,6 @@ namespace Rill.Samples
             return mesh;
         }
 
-        /// <summary>What the spring gives in one simulation tick, poured at the valley's head.</summary>
         /// <summary>Pours glue for one tick on the valley's left bank, above the stream.</summary>
         public static void PourGlue(LiquidField field, HeightGround ground, float cubicMetresPerSecond)
         {
@@ -102,6 +101,10 @@ namespace Rill.Samples
             field.Add(x, z, ground.Height(x, z) + 0.01f, GlueType, cubicMetresPerSecond / LiquidField.TickRate);
         }
 
+        /// <summary>The middle of the pond, on its bed (grid-local metres).</summary>
+        public static Vector3 Pond(HeightGround ground) => new Vector3(58 * Cell, ground.Height(58, Size / 2) + 0.2f, Size / 2 * Cell);
+
+        /// <summary>What the spring gives in one simulation tick, poured at the valley's head.</summary>
         public static void Pour(LiquidField field, HeightGround ground, float cubicMetresPerSecond)
         {
             const int x = 5, z = Size / 2;
@@ -124,6 +127,7 @@ namespace Rill.Samples
             // Clear water, and an opaque light grey glue (absorption rgb + turbidity; scatter rgb + roughness).
             _view.Show(_field, new[] { LiquidMaps.ClearWaterAbsorb, new Vector4(9f, 9f, 9.5f, 1f) },
                 new[] { LiquidMaps.ClearWaterScatter, new Vector4(0.62f, 0.62f, 0.6f, 0.25f) });
+            gameObject.AddComponent<Spray>().Show(_field);
         }
 
         private void Update()
@@ -147,7 +151,7 @@ namespace Rill.Samples
 
         private void OnGUI()
         {
-            GUILayout.BeginArea(new Rect(12, 12, 260, 170), GUI.skin.box);
+            GUILayout.BeginArea(new Rect(12, 12, 260, 230), GUI.skin.box);
             GUILayout.Label($"Spring: {Spring * 1000f:0} litres a second");
             Spring = GUILayout.HorizontalSlider(Spring, 0f, 0.2f);
             GUILayout.Label($"Rain: {Rain:0.00} m a minute");
@@ -155,6 +159,11 @@ namespace Rill.Samples
             GUILayout.Label($"Glue: {Glue * 1000f:0} litres a second");
             Glue = GUILayout.HorizontalSlider(Glue, 0f, 0.05f);
             GUILayout.Label($"Water: {_field.Total(1):0.0} m³, glue {_field.Total(GlueType) * 1000f:0} L, set {Set * 1000f:0} L, {_field.ActiveCount} tiles awake");
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Blast the pond")) _field.Blast(Pond(_ground), 2.5f, 9f);
+            if (GUILayout.Button("Throw a stone in"))
+                _field.Splash(Pond(_ground) + new Vector3(Random.Range(-2f, 2f), 0f, Random.Range(-2f, 2f)), 0.7f, 4.5f, 0.12f, 1.5f, new Vector3(0.6f, 0f, 0f));
+            GUILayout.EndHorizontal();
             GUILayout.EndArea();
         }
 

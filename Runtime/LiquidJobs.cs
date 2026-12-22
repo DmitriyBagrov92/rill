@@ -55,11 +55,23 @@ namespace Rill
 
             var area = VoxelSize * VoxelSize;
             var tile = z / LiquidField.TileSize * TilesX + x / LiquidField.TileSize;
+            // Only a column at its tile's edge has neighbours in another tile, which may sleep.
+            int ix = x % LiquidField.TileSize, iz = z % LiquidField.TileSize;
+            var edge = ix == 0 || iz == 0 || ix == LiquidField.TileSize - 1 || iz == LiquidField.TileSize - 1;
             for (var k = 0; k < n; k++)
             {
                 var s = c * MS + k;
                 var d = Depth[s];
                 var wet = d > LiquidField.WetDepth;
+                if (!wet && !edge)
+                {
+                    // Dry, and nobody to wake: nothing leaves it. (Its neighbours used to be looked over all the same — most
+                    // columns of a field with a stream in it.)
+                    Flux[s] = float4.zero;
+                    Target[s] = new int4(-1);
+                    continue;
+                }
+
                 var fs = Floor[s];
                 var cs = Ceil[s];
                 var h = wet ? LiquidMath.Head(fs, cs, d) : fs;
@@ -67,6 +79,7 @@ namespace Rill
                 var rate = t > 0 && t <= FlowRates.Length ? FlowRates[t - 1] : 1f;
                 // What lies over the liquid's yield depth runs; the rest clings to the ground (LiquidTraits.StickDepth).
                 var stick = t > 0 ? Traits[t - 1].StickDepth : 0f;
+                if (n == 1 && !edge && wet && stick <= 0f && Open(c, s, x, z, fs, cs, d, h, t, rate, area)) continue;
                 var mobile = d - stick;
                 var oldF = Flux[s];
                 var oldT = Target[s];
@@ -142,6 +155,52 @@ namespace Rill
                 Flux[s] = f;
                 Target[s] = tg;
             }
+        }
+
+        /// <summary>
+        /// The common case — one gap in this column and in the four beside it (open country) — with the four pipes reckoned
+        /// at once. The same sums in the same order as below: the same water to the bit. False: not that case.
+        /// </summary>
+        private bool Open(int c, int s, int x, int z, float fs, float cs, float d, float h, byte t, float rate, float area)
+        {
+            if (x == 0 || z == 0 || x == SizeX - 1 || z == SizeZ - 1) return false;
+            if ((Count[c + 1] | Count[c - 1] | Count[c + SizeX] | Count[c - SizeX]) != 1) return false;
+            if (Count[c + 1] + Count[c - 1] + Count[c + SizeX] + Count[c - SizeX] != 4) return false;
+            var sn = new int4(c + 1, c - 1, c + SizeX, c - SizeX) * MS;
+            var floor = new float4(Floor[sn.x], Floor[sn.y], Floor[sn.z], Floor[sn.w]);
+            var ceil = new float4(Ceil[sn.x], Ceil[sn.y], Ceil[sn.z], Ceil[sn.w]);
+            if (math.any(ceil < LiquidMath.Sky)) return false;
+            var dn = new float4(Depth[sn.x], Depth[sn.y], Depth[sn.z], Depth[sn.w]);
+            var hn = math.select(floor, floor + dn, dn > 0f);
+            var wb = math.max(fs, floor);
+            var runs = (math.min(cs, ceil) - wb >= LiquidMath.MinWindow) & (h > wb + LiquidField.WetDepth);
+            for (var k = 0; k < 4; k++)
+                if (dn[k] > 0f && Type[sn[k]] != t && !LiquidMath.Compatible(t, Type[sn[k]], Water, Rain)) runs[k] = false;
+            if (!math.any(runs))
+            {
+                Flux[s] = float4.zero;
+                Target[s] = new int4(-1);
+                return true;
+            }
+
+            var drive = h - hn;
+            var prev = math.select(float4.zero, Flux[s], Target[s] == sn);
+            var film = math.max(0f, math.min(h, cs) - wb);
+            var pipe = math.clamp(film, 1e-4f, LiquidTuning.MaxPipeDepth);
+            var q = prev + Dt * LiquidMath.G * pipe * rate * drive;
+            var u = math.abs(q) / (VoxelSize * pipe);
+            var rough = LiquidMath.G * LiquidTuning.Manning * LiquidTuning.Manning * u / LiquidMath.Pow43(pipe);
+            var damp = LiquidTuning.Damp * math.saturate(1f - drive / (LiquidTuning.RunningSlope * VoxelSize));
+            q = math.max(0f, q / (1f + Dt * (damp + LiquidTuning.FilmDrag / (film * film + 1e-6f) + rough)));
+            q = math.min(q, LiquidTuning.MaxFroude * math.sqrt(LiquidMath.G * pipe) * VoxelSize * pipe);
+            runs &= q > 0f;
+            var f = math.select(float4.zero, q, runs);
+            var outflow = (f.x + f.y + f.z + f.w) * Dt;
+            var have = d * area;
+            if (outflow > have) f *= have / outflow;
+            Flux[s] = f;
+            Target[s] = math.select(new int4(-1), sn, runs);
+            return true;
         }
     }
 
@@ -802,7 +861,14 @@ namespace Rill
         public NativeArray<half4> Shown;
         public float K;
 
-        public void Execute(int i) => Shown[i] = (half4)math.lerp((float4)Shown[i], (float4)Target[i], K);
+        public void Execute(int i)
+        {
+            float4 shown = Shown[i], target = Target[i];
+            // Small steps are eased (rain, a sheet creeping); a wave or a splash is followed nearly at once, or the light on it
+            // lags behind its shape.
+            var far = math.saturate(math.cmax(math.abs(target - shown)) * 2f - 0.3f);
+            Shown[i] = (half4)math.lerp(shown, target, math.lerp(K, math.min(1f, K * 5f), far));
+        }
     }
 
     /// <summary>
@@ -847,6 +913,10 @@ namespace Rill
         [NativeDisableParallelForRestriction] public NativeArray<float4> Flux;
         [NativeDisableParallelForRestriction] public NativeArray<int4> Target;
         [NativeDisableParallelForRestriction] public NativeArray<float2> Vel;
+        /// <summary>Per listed column (index · MaxSpans + k): the flow it had (<see cref="LiquidMomentumJob"/> puts it back).</summary>
+        [NativeDisableParallelForRestriction] public NativeArray<float4> OldFlux;
+        [NativeDisableParallelForRestriction] public NativeArray<int4> OldTarget;
+        [NativeDisableParallelForRestriction] public NativeArray<float2> OldVel;
 
         private const int MS = LiquidField.MaxSpans;
 
@@ -863,6 +933,9 @@ namespace Rill
                     OldFloor[s] = Floor[s]; OldCeil[s] = Ceil[s]; OldDepth[s] = Depth[s]; OldMud[s] = Mud[s]; OldType[s] = Type[s];
                 }
 
+                OldFlux[index * MS + k] = Flux[s];
+                OldTarget[index * MS + k] = Target[s];
+                OldVel[index * MS + k] = Vel[s];
                 Depth[s] = 0f;
                 Type[s] = 0;
                 Mud[s] = 0f;

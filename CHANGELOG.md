@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.4.0
+
+Water that moves like water: falls run down their rock, a blast throws a pond into the air, waves are round.
+
+- **Falls run down the face of the ledge.** A curtain used to be thrown 0.4–0.9 m clear of the wall whatever its
+  discharge, and hung in the air. The ground can now say where its face is (`ILiquidFace`, set `LiquidField.Face`;
+  `HeightGround` has it): a trickle clings to the rock and follows it over every bulge, a full stream leaps clear and
+  comes back where the rock juts out (`LiquidTuning.ClingFlow`, `LeapFlow`). A face is traced once per lip and kept until
+  the ground there changes. Without `ILiquidFace` a fall is drawn from the heights of its two columns.
+- **A new look for falls**: strands of two sizes that merge, tear and stretch as they fall, clear at the lip and whiter
+  toward the foot, over rock darkened by the wet. Still carried by the time the water left the lip.
+- **Blasts and splashes.** `LiquidField.Blast(at, radius, speed)` throws part of the liquid up as lumps and drives the
+  rest away; `Splash(…)` is the same for a body that falls in. Lumps fly their arcs (a Burst job, 512 at most) and land
+  back in the field: no liquid is made or lost (`AirborneVolume`). `Drops`, `Thrown` and `Landed` say where to draw
+  spray; `LandDrops()` brings everything down at once, before a save. A sluggish liquid heaves instead of splashing.
+- **Fix: water keeps its way when the ground under it changes.** Rebuilding a column threw away its flow and its
+  neighbours', so near ground that was still settling (after a blast, a landslide, digging) water stopped dead many
+  times a second and moved like glue. Flow and speed are now carried over wherever the gap between two columns is still
+  there. In the tests' pond, rebuilt ten times a second, a wave now keeps its energy to within 5 %; it used to lose all
+  of it. It also fixes a small loss of water at rebuilds.
+- **Round waves.** Where the surface bends, a cell of the sheet is drawn in up to 4 × 4 steps on a curve through the
+  columns' heights (`LiquidSheetJob.Smooth`, `LiquidView.Smooth`, near the camera: `SmoothWithin`), so a wave has no flat
+  facets. Still water keeps its coarse mesh, and there are no cracks between fine and coarse cells.
+- The shader maps follow a sudden change about five times faster than a slow one: a splash's edge no longer lags.
+- **A faster tick**: open country (one gap in a column and in its neighbours) has its four pipes reckoned at once, and dry
+  columns are passed over. Against 0.3.0 in one run: ×0.92 in a cloudburst, ×0.89 dry (the same water to the bit).
+- **For hosts that fill `LiquidSheetJob` themselves:** it has a new required field, `Faces = field.Faces`; call
+  `field.TraceFaces()` before it.
+- The sample has a blast, a stone to throw, and a `Spray` component that draws the lumps.
+- 101 tests.
+
 ## 0.3.0
 
 - **The sun dries the water** (`LiquidField.EvaporationMetersPerMinute`): open water of a type that evaporates loses
