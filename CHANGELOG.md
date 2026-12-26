@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.0
+
+Water on steep ground lies on it.
+
+- **Runs** (`LiquidRuns`, shader Rill/Run). Down a steep bank or a ledge the water used to be a sheet hung between the
+  columns' centres and a curtain in the air: from the side there was nothing under it, its patterns slid over it, and every
+  part of a stepped fall began with a level line. Now it is drawn on the ground's own mesh as a film as thick as the water
+  that runs there. It leaves through the low places of the lip, each lane from its own spot, gathers in hollows, clings to
+  the wall and clouds at its own pace. Where it leaves the ground, under an overhang, the curtain stays.
+- To use it: `LiquidView.Ground`, or `ILiquidShape` + `LiquidRuns` for your own ground and frame order (`HeightGround` has
+  it). Without it everything is drawn as before. The simulation is the same to the bit.
+- **A trickle does not blink.** A lip's water fades in and out by its flow instead of being cut at a threshold, thin threads
+  no longer show only while a lump runs through them, and nothing in a run's look changes faster than about six times a second.
+- **No level stripes.** `RillGroundFilm` mixes the water's height at full precision (a texture unit's 1/256 steps soaked a
+  wall in fine level stripes), and on a steep face the ground is wet by the run on it, not up to a level. A curtain's strands
+  each begin and end at their own height, unless it falls into a pool.
+- Cheaper to draw: open water reads its map nine times for sixteen, and `RillGroundFilm` looks up no film on a wall. What runs cost
+  against the curtains is in the README.
+- **Less white.** Low on a run the air in it only clouds the water, in its own cool tint, instead of painting it white, and the
+  froth where it lands lets the bed show through.
+- `LiquidRuns.Wet(x, z)`: how far a column's ground is wet by a run.
+- The sample's valley uses it.
+- `HeightGround` tells how far a point is from its mesh by the triangles round it, not by the slope of its own cell alone
+  (at the foot of a ledge that jumped, and the threads on the wall broke along a level line).
+- `LiquidRuns.Bed`: how much of the ground's light comes through the film, for a host that draws its ground wet.
+- 140 tests.
+
 ## 0.4.0
 
 Water that moves like water: falls run down their rock, a blast throws a pond into the air, waves are round.

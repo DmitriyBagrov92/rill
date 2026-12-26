@@ -24,6 +24,8 @@ namespace Rill
         [Range(1, 4)] public int Smooth = 4;
         [Tooltip("How far from the main camera (m) waves are drawn curved. 0: everywhere.")]
         [Min(0f)] public float SmoothWithin = 40f;
+        [Tooltip("The ground's own meshes: water on steep ground is drawn on them, as a film (LiquidRuns). None: as sheets and curtains.")]
+        public MeshFilter[] Ground;
         [Tooltip("Columns a side of one mesh chunk.")]
         public int ChunkSize = 16;
         [Tooltip("Step the liquid every frame. Off: the host steps the field itself.")]
@@ -49,6 +51,9 @@ namespace Rill
 
         public LiquidField Field => _field;
         public LiquidMaps Maps => _maps;
+        /// <summary>The water on steep ground (null without <see cref="Ground"/>).</summary>
+        public LiquidRuns Runs => _runs;
+        private LiquidRuns _runs;
 
         /// <summary>Starts drawing a field. <paramref name="absorb"/>, <paramref name="scatter"/>: the liquids' optics (<see cref="LiquidMaps.SetOptics"/>); none = clear water.</summary>
         public void Show(LiquidField field, Vector4[] absorb = null, Vector4[] scatter = null)
@@ -58,6 +63,7 @@ namespace Rill
             _field.SurfaceChanged += OnSurfaceChanged;
             _maps = new LiquidMaps(field, transform.position);
             _maps.SetOptics(absorb, scatter);
+            if (Ground != null && Ground.Length > 0 && field.Ground is ILiquidShape) _runs = new LiquidRuns(field, transform.position);
             if (Material == null)
             {
                 Material = RillDefaults.WaterMaterial();
@@ -75,6 +81,8 @@ namespace Rill
             _field = null;
             _maps?.Dispose();
             _maps = null;
+            _runs?.Dispose();
+            _runs = null;
             foreach (var chunk in _chunks.Values)
             {
                 if (chunk.Renderer != null) Kill(chunk.Renderer.gameObject);
@@ -103,6 +111,23 @@ namespace Rill
             if (_field == null) return;
             _maps.Update(Time.deltaTime);
             Rebuild();
+            if (_runs == null) return;
+            _runs.Update(Time.deltaTime, Eye);
+            DrawRuns();
+        }
+
+        private Vector3 Eye => Camera.main != null ? Camera.main.transform.position : transform.position;
+
+        /// <summary>Draws the water on the ground's meshes, this frame (done by itself while playing).</summary>
+        public void DrawRuns()
+        {
+            if (_runs == null || !_runs.Any) return;
+            foreach (var g in Ground)
+            {
+                if (g == null || g.sharedMesh == null) continue;
+                var box = g.GetComponent<Renderer>().bounds;
+                if (_runs.Touches(box)) _runs.Draw(g.sharedMesh, g.transform.localToWorldMatrix, box);
+            }
         }
 
         /// <summary>Brings the picture up to the simulation's present state at once (a capture then shows exactly this tick).</summary>
@@ -111,6 +136,7 @@ namespace Rill
             if (_field == null) return;
             for (var guard = 0; guard < 64 && _dirty.Count > 0; guard++) Rebuild();
             _maps.Update(0f, snap: true);
+            _runs?.Update(0f, Eye, snap: true);
         }
 
         /// <summary>A tile's liquid surface changed (columns x0..x1, z0..z1, heights lo..hi m): the chunks that show it are re-meshed.</summary>
@@ -207,7 +233,7 @@ namespace Rill
     /// <summary>What the package makes for a host that brings nothing of its own: the water's material and its wave normals.</summary>
     public static class RillDefaults
     {
-        private static Texture2D _waves;
+        private static Texture2D _waves, _grain;
 
         /// <summary>A material of the water shader (Rill/Water) with generated wave normals.</summary>
         public static Material WaterMaterial()
@@ -291,6 +317,19 @@ namespace Rill
         }
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-        private static void Forget() => _waves = null;
+        private static void Forget() => _waves = _grain = null;
+
+        /// <summary>Plain noise for the runs' threads (shader Rill/Run): made once.</summary>
+        internal static Texture2D RunGrain()
+        {
+            if (_grain != null) return _grain;
+            const int size = 256;
+            var bytes = new byte[size * size];
+            new System.Random(5).NextBytes(bytes);
+            _grain = new Texture2D(size, size, TextureFormat.R8, false, true) { name = "Rill Run Grain", wrapMode = TextureWrapMode.Repeat, filterMode = FilterMode.Bilinear, hideFlags = HideFlags.DontSave };
+            _grain.SetPixelData(bytes, 0);
+            _grain.Apply(false, true);
+            return _grain;
+        }
     }
 }

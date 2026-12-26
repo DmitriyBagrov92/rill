@@ -62,6 +62,13 @@ float4 RillSkyWaterSmooth(float2 uv)
     return RillMapSmooth(TEXTURE2D_ARGS(_RillSkyWater, sampler_RillSkyWater), uv);
 }
 
+float4 RillSkyRow(float3 x, float y, float3 w)
+{
+    return SAMPLE_TEXTURE2D_LOD(_RillSkyWater, sampler_RillSkyWater, float2(x.x, y), 0) * w.x
+        + SAMPLE_TEXTURE2D_LOD(_RillSkyWater, sampler_RillSkyWater, float2(x.y, y), 0) * w.y
+        + SAMPLE_TEXTURE2D_LOD(_RillSkyWater, sampler_RillSkyWater, float2(x.z, y), 0) * w.z;
+}
+
 // Catmull-Rom (interpolating) reconstruction from 16 column centres: smooth (C1) like the B-spline — round iso-lines,
 // no cell outline — but it passes through each column's own value, so even a one-column puddle keeps its water over its
 // own column and is cut there (the B-spline smears it into its dry neighbours, where the sheet doesn't belong).
@@ -75,17 +82,44 @@ float4 RillSkyWaterSharp(float2 uv)
     float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
     float2 w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
     float2 w3 = 0.5 * f3 - 0.5 * f2;
-    float wx[4] = { w0.x, w1.x, w2.x, w3.x };
-    float wy[4] = { w0.y, w1.y, w2.y, w3.y };
-    float4 sum = 0;
-    [unroll] for (int y = 0; y < 4; y++)
-    [unroll] for (int x = 0; x < 4; x++)
-    {
-        float2 c = (i + float2(x - 1, y - 1) + 0.5) * _RillSkyWaterTexel.xy;
-        sum += SAMPLE_TEXTURE2D_LOD(_RillSkyWater, sampler_RillSkyWater, c, 0) * (wx[x] * wy[y]);
-    }
-
+    // (Nine reads for sixteen: the two middle columns of each row share one, between them.)
+    float2 mid = w1 + w2;
+    float2 x0 = (i - 0.5) * _RillSkyWaterTexel.xy, x1 = (i + 0.5 + w2 / mid) * _RillSkyWaterTexel.xy, x3 = (i + 2.5) * _RillSkyWaterTexel.xy;
+    float4 sum = RillSkyRow(float3(x0.x, x1.x, x3.x), x0.y, float3(w0.x, mid.x, w3.x)) * w0.y
+        + RillSkyRow(float3(x0.x, x1.x, x3.x), x1.y, float3(w0.x, mid.x, w3.x)) * mid.y
+        + RillSkyRow(float3(x0.x, x1.x, x3.x), x3.y, float3(w0.x, mid.x, w3.x)) * w3.y;
     return sum;
+}
+
+float2 RillHash22(float2 p)
+{
+    float3 p3 = frac(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.xx + p3.yz) * p3.zy);
+}
+
+float RillValueNoise(float2 p)
+{
+    float2 i = floor(p), f = p - i;
+    f = f * f * (3.0 - 2.0 * f);
+    return lerp(lerp(RillHash22(i).x, RillHash22(i + float2(1, 0)).x, f.x), lerp(RillHash22(i + float2(0, 1)).x, RillHash22(i + 1.0).x, f.x), f.y);
+}
+
+// Water on steep ground (Rill.LiquidRuns), per column: x how far the sheet gives way to a run, y the curtains,
+// z the ground is wet by a run on it, w a run is within two columns.
+TEXTURE2D(_RillRunHide); SAMPLER(sampler_RillRunHide);
+float _RillRunOn;
+
+// The surface's height between column centres, mixed at full precision. (A texture unit mixes in steps of 1/256: where the
+// height drops a metre or two from one column to the next they are half-centimetre stairs, and a wall that follows them
+// was soaked in fine level stripes.)
+float RillSkyHeight(float2 uv)
+{
+    float2 t = uv * _RillSkyWaterTexel.zw - 0.5;
+    float2 i = floor(t), f = t - i;
+    int2 a = (int2)max(i, 0), b = (int2)min(i + 1, _RillSkyWaterTexel.zw - 1);
+    return lerp(lerp(LOAD_TEXTURE2D_LOD(_RillSkyWater, a, 0).y, LOAD_TEXTURE2D_LOD(_RillSkyWater, int2(b.x, a.y), 0).y, f.x),
+        lerp(LOAD_TEXTURE2D_LOD(_RillSkyWater, int2(a.x, b.y), 0).y, LOAD_TEXTURE2D_LOD(_RillSkyWater, b, 0).y, f.x), f.y);
 }
 
 // A film of water lying on open, level-ish ground (returned), and `under`: how far the ground here lies under a sheet of
@@ -99,16 +133,26 @@ half RillGroundFilm(float3 posWS, float normalY, out half under)
     if (any(uv < 0.0) || any(uv > 1.0)) return 0;
     float4 near = SAMPLE_TEXTURE2D_LOD(_RillSkyWater, sampler_RillSkyWater, uv, 0);
     if (near.z <= 0.001 || posWS.y < near.y - 3.0) return 0; // dry here, or far under the open ground (a tunnel)
-    under = (half)(saturate((near.y - posWS.y) * 20.0) * saturate(near.x * 4.0));
+    // On a steep face water running down it is what wets it, not a level: soaked by height it had a straight level edge,
+    // which no wall has. It is wet under the run and a little to its sides, along an edge that goes down with the water.
+    half byRun = 0;
+    if (_RillRunOn > 0.5 && normalY < 0.8)
+    {
+        float2 run = SAMPLE_TEXTURE2D_LOD(_RillRunHide, sampler_RillRunHide, uv, 0).ba;
+        byRun = (half)(smoothstep(0.0, 0.5, run.y) * (1.0 - smoothstep(0.6, 0.8, normalY)));
+        if (byRun > 0.0h && run.x > 0.0) // (dry beside it: nothing to work out)
+        {
+            float2 q = float2(posWS.x + posWS.z, posWS.x - posWS.z) * 2.3 + posWS.y * 0.35;
+            float ragged = (RillValueNoise(q) - 0.5) * 0.5 + (RillValueNoise(q * 3.1 + 7.0) - 0.5) * 0.25;
+            under = (half)smoothstep(0.25, 0.8, run.x + ragged * saturate(run.x * 4.0));
+        }
+    }
+
+    if (byRun < 1.0h) under = lerp((half)(saturate((RillSkyHeight(uv) - posWS.y) * 20.0) * saturate(near.x * 4.0)), under, byRun);
+    if (normalY <= 0.7) return 0; // (no film on a wall: nothing to look up)
+
     // Films lie on level ground: none on a slope steeper than ~45°, a full one under ~25°.
     return (half)smoothstep(0.15, 0.6, RillSkyWaterSmooth(uv).z) * (half)smoothstep(0.7, 0.9, normalY);
-}
-
-float2 RillHash22(float2 p)
-{
-    float3 p3 = frac(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
-    p3 += dot(p3, p3.yzx + 33.33);
-    return frac((p3.xx + p3.yz) * p3.zy);
 }
 
 // 1 where the sky reaches this point (nothing solid above it), fading over half a metre under an overhang's edge.

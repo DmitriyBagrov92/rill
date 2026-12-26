@@ -134,6 +134,16 @@ namespace Rill
         public const float FullDrop = 1f;
         /// <summary>Seconds foam lives once nothing makes it any more (it rides the flow meanwhile).</summary>
         public const float FoamLife = 2.5f;
+
+        // ---- runs down steep ground (LiquidRuns)
+        /// <summary>The surface falling this steeply from a column to the next (m a metre) is a run: drawn on the ground itself.</summary>
+        public const float RunSlope = 0.48f;
+        /// <summary>A lip's flow (m³/s) around which its run fades in: well under it nothing is drawn, well over it all of it.</summary>
+        public const float RunTrickle = 0.0008f;
+        /// <summary>How fast (1/s) a run follows its lip's flow.</summary>
+        public const float RunEase = 3.6f;
+        /// <summary>What the amounts of water in the runs' maps are multiplied by (the shader divides by it).</summary>
+        public const float RunAmount = 64f;
     }
 
     /// <summary>Shared rules of the layered liquid (Burst-safe statics). Heights are metres, grid-local.</summary>

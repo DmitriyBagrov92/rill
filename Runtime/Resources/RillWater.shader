@@ -120,6 +120,9 @@ Shader "Rill/Water"
                 return o;
             }
 
+            // Water on steep ground is drawn on the ground itself (LiquidRuns, shader Rill/Run): how far this place is its.
+            // (_RillRunHide, RillWater.hlsl)
+
             half3 SampleWaves(float2 uv)
             {
                 return UnpackNormalScale(SAMPLE_TEXTURE2D(_NormalMap, sampler_NormalMap, uv), _WaveStrength);
@@ -177,7 +180,7 @@ Shader "Rill/Water"
             // Falling water at u metres along the lip, t seconds under it: strands that thicken, wander, merge and tear. A
             // trickle is only its thickest strands; a full fall closes into a sheet that breaks up and whitens on its way.
             // Returns coverage and whiteness; h = how thick the water is here (0..1).
-            float2 FallLook(float u, float t, float down, float strength, float midHeld, float fineHeld, out float h)
+            float2 FallLook(float u, float t, float down, float strength, float midHeld, float fineHeld, float pool, out float h)
             {
                 float flight = RillTime() - t;
                 float wild = saturate(t * 2.2 + 0.1);
@@ -192,6 +195,10 @@ Shader "Rill/Water"
                 float s = sqrt(strength);
                 float cut = lerp(0.66, 0.12, s) + down * down * 0.1;
                 float cover = smoothstep(cut, cut + 0.16, h) * saturate(strength * 40.0);
+                // It never begins or ends in a level line: each strand leaves the lip and is lost at the foot at its own height,
+                // unless there is a pool to fall into.
+                float fallen = down * down, own = WaterValueNoise(float2(u * 5.0 + 31.0, 2.0)) * 0.6 + WaterValueNoise(float2(u * 14.0, 9.0)) * 0.4;
+                cover *= smoothstep(0.0, 0.05, fallen - own * 0.07) * lerp(1.0 - smoothstep(0.7, 1.0, fallen + own * 0.3), 1.0, pool);
                 float grown = saturate(t * 1.7) * (0.3 + 0.55 * s);
                 float white = saturate(grown * 0.85 + ((mid - 0.5) * 0.7 + (clump - 0.5) * 0.7 + (fine - 0.5) * 0.9) * (0.45 + 0.6 * wild));
                 return float2(cover, white);
@@ -206,6 +213,24 @@ Shader "Rill/Water"
                 // hold water there; under a roof, and where the maps are empty, from the vertices. Both weights are smooth.
                 float2 suv = (input.positionWS.xz - _RillSkyRect.xy) * _RillSkyRect.zw;
                 bool mapped = _RillSkyWaterTexel.z > 0 && all(suv > 0.0) && all(suv < 1.0);
+                // Where a run has taken over nothing of the sheet or its curtains is worked out at all.
+                half gives = 1.0h;
+                float3 face = cross(ddy(input.positionWS), ddx(input.positionWS));
+                if (_RillRunOn > 0.5 && mapped && input.edge.y > 0.5)
+                {
+                    float2 taken = SAMPLE_TEXTURE2D_LOD(_RillRunHide, sampler_RillRunHide, suv, 0).rg;
+                    if (input.edge.y > 1.5) gives = 1.0h - (half)smoothstep(0.3, 0.8, taken.g);
+                    else if (taken.r > 0.0)
+                    {
+                        // (the calm sheet gives way along a ragged line, never a column's straight side)
+                        float2 q0 = input.positionWS.xz;
+                        float2 ragged = float2(WaterValueNoise(q0 * 5.0), WaterValueNoise(q0.yx * 5.0 + 9.0)) - 0.5;
+                        half gone = (half)smoothstep(0.45, 0.62, SAMPLE_TEXTURE2D_LOD(_RillRunHide, sampler_RillRunHide, suv + ragged * 0.34 * _RillSkyRect.zw, 0).r);
+                        float level = abs(face.y) / max(length(face), 1e-9);
+                        gives = (1.0h - gone) * lerp(1.0h, (half)smoothstep(0.72, 0.88, level), (half)smoothstep(0.02, 0.3, taken.r)); // (nor do its slabs lean on the wall)
+                    }
+                    if (gives <= 0.002h) discard;
+                }
                 half open = mapped ? (half)saturate(input.edge.y) : 0.0h;
                 half falling = (half)saturate(input.edge.y - 1.0); // a waterfall's curtain (edge.y = 2)
                 open *= 1.0h - falling;
@@ -231,10 +256,10 @@ Shader "Rill/Water"
                 half fallBody = 1; // white water isn't paint: its strands light and shade one another
                 if (falling > 0.5h)
                 {
-                    float grain;
-                    fall = FallLook(fallAcross, max(0.0, input.edge.y - 2.0), input.data.z, saturate(input.edge.x), midHeld, fineHeld, grain);
+                    float grain, pool = mapped ? smoothstep(0.3, 0.7, RillSkyWaterSmooth(suv).x) : 1.0;
+                    fall = FallLook(fallAcross, max(0.0, input.edge.y - 2.0), input.data.z, saturate(input.edge.x), midHeld, fineHeld, pool, grain);
                     float beside;
-                    FallLook(fallAcross + 0.012, max(0.0, input.edge.y - 2.0), input.data.z, saturate(input.edge.x), midHeld, 0.0, beside);
+                    FallLook(fallAcross + 0.012, max(0.0, input.edge.y - 2.0), input.data.z, saturate(input.edge.x), midHeld, 0.0, pool, beside);
                     fallN = half3(clamp((grain - beside) * 3.5, -0.9, 0.9), 0, 1);
                     fallBody = (half)lerp(0.42, 1.12, smoothstep(0.3, 0.72, grain));
                 }
@@ -301,6 +326,7 @@ Shader "Rill/Water"
                 mud *= 1.0 - saturate(absorbOwn.a);
                 float4 absorb = lerp(absorbOwn, _RillLiquidAbsorb[rainType], mud);
                 float4 scatterC = lerp(scatterOwn, _RillLiquidScatter[rainType], mud);
+                edgeMask *= gives;
                 if (edgeMask <= 0.002h || farSide) discard;
 
                 float2 screenUV = input.positionNDC.xy / input.positionNDC.w;
@@ -369,7 +395,7 @@ Shader "Rill/Water"
                 // White water only where it moves fast or falls (still puddles have no foam rim); it breaks up with the
                 // wave-normal detail, so there's no grid and it moves with the waves.
                 // A little foam is flecks riding the wave crests, a lot of it closes into white: the wave detail is cut at a
-                // threshold that drops as the foam grows (a veil of even grey over the stream reads as milk, not water).
+                // threshold that drops as the foam grows (a veil of even grey over the stream reads as milk, not water). The water is seen through it: solid, it lay as grey paint.
                 // The wave detail gives the patches (they ride the waves); fine bubbles break their rims up.
                 half bubbles = (half)(WaterValueNoise(input.positionWS.xz * 13.0 + RillTime() * 0.25) * 0.6
                                       + WaterValueNoise(input.positionWS.xz * 31.0 - RillTime() * 0.4) * 0.4);
@@ -378,7 +404,7 @@ Shader "Rill/Water"
                 half foam = saturate(f * 1.5h) * (half)smoothstep(1.0 - f * 1.15, 1.5 - f * 0.9, noise);
                 foam *= (half)(1.0 - turbidity * 0.5);
                 half3 foamLit = _FoamColor.rgb * inLight * 0.95h;
-                color = lerp(color, foamLit * lerp(1.0h, fallBody * (0.8h + 0.35h * saturate(dot(n, sun.direction)) * sunVis), falling), lerp(foam * 0.85h, foamIn * 0.92h, falling)); // falling water breaks into white
+                color = lerp(color, foamLit * lerp(1.0h, fallBody * (0.8h + 0.35h * saturate(dot(n, sun.direction)) * sunVis), falling), lerp(foam * 0.4h, foamIn * 0.92h, falling)); // falling water breaks into white
 
                 // Soft edge: the shoreline fades into the ground over a few centimetres (where the ground rises through
                 // the sheet the terrain cuts it along its own contour); an open edge on level ground is the noisy
@@ -391,7 +417,7 @@ Shader "Rill/Water"
                 // falling water: glassy at the lip (the rock shows through), aerated and dense toward its foot
                 half fallAlpha = lerp(0.42h, 0.94h, foamIn);
                 half alpha = under ? 0.9h : edgeMask * lerp(lerp(thick, 0.7h + 0.3h * thick, open), fallAlpha, falling);
-                alpha = max(alpha, foam * 0.85h * edgeMask * (1.0h - falling)); // white water is opaque, not glass
+                alpha = max(alpha, foam * 0.4h * edgeMask * (1.0h - falling)); // (froth on a hair of water still shows)
                 // The shoreline: where the sheet runs into the ground it is cut by the ground's triangles — a polyline of
                 // half-metre segments, and with opaque (muddy) water a hard one. Water thins to nothing there: the last
                 // few centimetres of real thickness over the ground fade out (how many wanders with world noise, so the

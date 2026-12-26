@@ -117,12 +117,14 @@ namespace Rill.Samples
             _field = Build(out _ground);
             var land = new GameObject("Ground");
             land.transform.SetParent(transform, false);
-            land.AddComponent<MeshFilter>().sharedMesh = GroundMesh(_ground);
+            var shape = land.AddComponent<MeshFilter>();
+            shape.sharedMesh = GroundMesh(_ground);
             var material = new Material(Shader.Find("Universal Render Pipeline/Lit"));
             material.SetColor("_BaseColor", new Color(0.3f, 0.32f, 0.22f));
             material.SetFloat("_Smoothness", 0.05f);
             land.AddComponent<MeshRenderer>().sharedMaterial = material;
             _view = gameObject.AddComponent<LiquidView>();
+            _view.Ground = new[] { shape }; // water on steep ground is drawn on this very mesh
             _view.Simulate = false; // this script steps the field itself, to pour the spring in step with it
             // Clear water, and an opaque light grey glue (absorption rgb + turbidity; scatter rgb + roughness).
             _view.Show(_field, new[] { LiquidMaps.ClearWaterAbsorb, new Vector4(9f, 9f, 9.5f, 1f) },
